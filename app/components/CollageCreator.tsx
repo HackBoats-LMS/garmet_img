@@ -832,7 +832,9 @@ export function CollageCreator({
       if (typeof window !== 'undefined') {
         try {
           localStorage.setItem(slotTagsStorageKey, JSON.stringify(updated));
-        } catch {}
+        } catch {
+          // localStorage disabled or storage quota exceeded
+        }
       }
       return updated;
     });
@@ -851,7 +853,9 @@ export function CollageCreator({
       if (typeof window !== 'undefined') {
         try {
           localStorage.setItem(slotTagsStorageKey, JSON.stringify(merged));
-        } catch {}
+        } catch {
+          // localStorage disabled or storage quota exceeded
+        }
       }
       return merged;
     });

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { auth } from '@/lib/auth';
 import {
   getRecordedRequests,
   getRecordedRequestById,
@@ -14,6 +15,11 @@ import prisma from '@/lib/prisma';
 
 // GET: Return all non-expired recorded webhook requests from DB + retention status
 export async function GET() {
+  const session = await auth();
+  if ((session?.user as any)?.role !== 'admin') {
+    return NextResponse.json({ error: 'Unauthorized: Admin access required' }, { status: 401 });
+  }
+
   const requests = await getRecordedRequests();
   return NextResponse.json({
     success: true,
@@ -25,6 +31,11 @@ export async function GET() {
 
 // DELETE: Clear all recorded webhook requests
 export async function DELETE() {
+  const session = await auth();
+  if ((session?.user as any)?.role !== 'admin') {
+    return NextResponse.json({ error: 'Unauthorized: Admin access required' }, { status: 401 });
+  }
+
   await clearRecordedRequests();
   return NextResponse.json({ success: true, message: 'All logs cleared' });
 }
@@ -32,6 +43,11 @@ export async function DELETE() {
 // POST: Actions for testing, replaying, cleanup, or simulating incoming orders
 export async function POST(req: NextRequest) {
   try {
+    const session = await auth();
+    if ((session?.user as any)?.role !== 'admin') {
+      return NextResponse.json({ error: 'Unauthorized: Admin access required' }, { status: 401 });
+    }
+
     const body = await req.json().catch(() => ({}));
     const action = body.action || 'generate_sample';
 

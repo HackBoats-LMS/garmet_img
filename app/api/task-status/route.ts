@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { uploadGeneratedAsset, isStorageConfigured } from '@/lib/storage';
 import { appendGeneratedImageEntry } from '@/lib/generated-images';
+import { auth } from '@/lib/auth';
+import { safeTimingCompare } from '@/lib/security';
+import { getSetting } from '@/lib/settings';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
@@ -83,8 +86,55 @@ async function syncCompletedImageToProduct(
   }
 }
 
+async function persistPermanentGeneratedImage(
+  rawUrl: string,
+  userId: string,
+  orderId: string,
+  poseId: string,
+  taskId: string,
+  provider: string
+): Promise<{ ok: true; url: string } | { ok: false; error: string }> {
+  const isPermanentAlready =
+    rawUrl.includes('.r2.dev') ||
+    rawUrl.includes('.r2.cloudflarestorage.com') ||
+    rawUrl.includes('res.cloudinary.com') ||
+    rawUrl.includes('cloudinary.com');
+
+  if (isPermanentAlready) {
+    return { ok: true, url: rawUrl };
+  }
+
+  if (!isStorageConfigured()) {
+    return {
+      ok: false,
+      error:
+        'Permanent storage (Cloudflare R2 / Cloudinary) is not configured on the server. Refusing to save temporary link that will expire.',
+    };
+  }
+
+  for (let rAttempt = 1; rAttempt <= 3; rAttempt++) {
+    try {
+      console.log(`[task-status] Uploading ${provider} asset to permanent storage (attempt ${rAttempt}/3)...`);
+      const permanentUrl = await uploadGeneratedAsset(rawUrl, userId, orderId, poseId);
+      console.log(`[task-status] ✅ Asset permanently stored: ${permanentUrl}`);
+      return { ok: true, url: permanentUrl };
+    } catch (cErr: any) {
+      console.warn(`[task-status] Permanent upload attempt ${rAttempt}/3 failed:`, cErr?.message || cErr);
+      if (rAttempt < 3) {
+        await new Promise((r) => setTimeout(r, rAttempt * 1500));
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    error: `Image generated (${taskId}), but failed to save permanently to Cloudflare R2 storage. Please retry.`,
+  };
+}
+
 export async function GET(req: NextRequest) {
   try {
+    const session = await auth().catch(() => null);
     const { searchParams } = new URL(req.url);
     const taskId = searchParams.get('taskId');
     const customKey = searchParams.get('apiKey');
@@ -94,6 +144,14 @@ export async function GET(req: NextRequest) {
     const productId = searchParams.get('productId') || null;
     const poseId = searchParams.get('poseId') || taskId || 'pose';
 
+    const apiKey = req.headers.get('x-api-key') || req.headers.get('authorization')?.replace(/^Bearer\s+/i, '');
+    const syncApiKey = await getSetting('SYNC_API_KEY', process.env.SYNC_API_KEY);
+    const hasInternalKey = Boolean(syncApiKey && apiKey && safeTimingCompare(apiKey, syncApiKey));
+
+    if (!session?.user && !hasInternalKey && !customKey) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
     if (!taskId) {
       return NextResponse.json({ error: 'taskId is required' }, { status: 400 });
     }
@@ -101,11 +159,12 @@ export async function GET(req: NextRequest) {
     // Determine configured engine from DB
     let configuredEngine = 'Qubico/flux1-schnell';
     try {
-      const rows: any[] = await prisma.$queryRawUnsafe(`
-        SELECT "selectedEngine" FROM "StudioConfig" WHERE "id" = 'global_studio_config' LIMIT 1;
-      `);
-      if (rows?.[0]?.selectedEngine) {
-        configuredEngine = rows[0].selectedEngine;
+      const config = await prisma.studioConfig.findUnique({
+        where: { id: 'global_studio_config' },
+        select: { selectedEngine: true },
+      });
+      if (config?.selectedEngine) {
+        configuredEngine = config.selectedEngine;
       }
     } catch (e) {
       console.warn('[task-status] DB config note:', e);
@@ -120,7 +179,8 @@ export async function GET(req: NextRequest) {
     // Check Kie.ai if explicitly requested
     // ─────────────────────────────────────────────────────────────
     if (explicitProvider === 'kie-ai') {
-      const kieApiKey = (customKey || process.env.KIE_API_KEY || '').trim();
+      const dynamicKie = await getSetting('KIE_API_KEY', process.env.KIE_API_KEY);
+      const kieApiKey = (customKey || dynamicKie || '').trim();
       
       if (!kieApiKey) {
         return NextResponse.json({ error: 'Kie.ai API key not configured' }, { status: 401 });
@@ -177,7 +237,9 @@ export async function GET(req: NextRequest) {
             if (parsedRj?.resultUrls?.[0]) {
               finalImageUrl = parsedRj.resultUrls[0];
             }
-          } catch {}
+          } catch (rjErr) {
+            console.warn('[task-status] Could not parse resultJson payload:', rjErr);
+          }
         }
 
         if (!finalImageUrl) {
@@ -218,35 +280,23 @@ export async function GET(req: NextRequest) {
         }
 
           if (finalImageUrl) {
-            let permanentUrl = finalImageUrl;
-            const isKieTemp = finalImageUrl.includes('tempfile') || finalImageUrl.includes('aiquickdraw') || finalImageUrl.includes('kie.ai');
-
-            if (isStorageConfigured()) {
-              let uploadSuccess = false;
-              for (let rAttempt = 1; rAttempt <= 3; rAttempt++) {
-                try {
-                  console.log(`[task-status] Uploading generated asset to R2 (attempt ${rAttempt}/3)...`);
-                  permanentUrl = await uploadGeneratedAsset(finalImageUrl, userId, orderId, poseId);
-                  uploadSuccess = true;
-                  console.log(`[task-status] ✅ Generated asset permanently stored in R2: ${permanentUrl}`);
-                  break;
-                } catch (cErr: any) {
-                  console.warn(`[task-status] R2 upload attempt ${rAttempt}/3 failed:`, cErr?.message || cErr);
-                  if (rAttempt < 3) {
-                    await new Promise(r => setTimeout(r, rAttempt * 1500));
-                  }
-                }
-              }
-
-              if (!uploadSuccess && isKieTemp) {
-                return NextResponse.json({
-                  status: 'failed',
-                  error: 'Image generated, but failed to save permanently to Cloudflare R2 storage. Please retry.',
-                  taskId,
-                  provider: 'kie-ai'
-                });
-              }
+            const persisted = await persistPermanentGeneratedImage(
+              finalImageUrl,
+              userId,
+              orderId,
+              poseId,
+              taskId,
+              'kie-ai'
+            );
+            if (!persisted.ok) {
+              return NextResponse.json({
+                status: 'failed',
+                error: persisted.error,
+                taskId,
+                provider: 'kie-ai',
+              });
             }
+            const permanentUrl = persisted.url;
 
             await syncCompletedImageToOrder(orderId, poseId, permanentUrl);
 
@@ -273,7 +323,8 @@ export async function GET(req: NextRequest) {
     // Check Segmind v2 API if Segmind is primary or explicitly requested
     // ─────────────────────────────────────────────────────────────
     if (isSegmindPrimary || explicitProvider === 'segmind') {
-      const rawSegmindKey = (customKey || process.env.SEGMIND_API_KEY || '').trim();
+      const dynamicSegmind = await getSetting('SEGMIND_API_KEY', process.env.SEGMIND_API_KEY);
+      const rawSegmindKey = (customKey || dynamicSegmind || '').trim();
       const segmindApiKey = rawSegmindKey.replace(/^Bearer\s+/i, '').replace(/^["']|["']$/g, '').trim();
 
       if (segmindApiKey) {
@@ -330,14 +381,23 @@ export async function GET(req: NextRequest) {
                 }
 
                 if (imageUrl) {
-                  let permanentUrl = imageUrl;
-                  if (isStorageConfigured()) {
-                    try {
-                      permanentUrl = await uploadGeneratedAsset(imageUrl, userId, orderId, poseId);
-                    } catch (cErr) {
-                      console.warn('[task-status] Cloudinary upload fallback:', cErr);
-                    }
+                  const persisted = await persistPermanentGeneratedImage(
+                    imageUrl,
+                    userId,
+                    orderId,
+                    poseId,
+                    taskId,
+                    'segmind'
+                  );
+                  if (!persisted.ok) {
+                    return NextResponse.json({
+                      status: 'failed',
+                      error: persisted.error,
+                      taskId,
+                      provider: 'segmind',
+                    });
                   }
+                  const permanentUrl = persisted.url;
 
                   await syncCompletedImageToOrder(orderId, poseId, permanentUrl);
 
@@ -364,7 +424,8 @@ export async function GET(req: NextRequest) {
     // ─────────────────────────────────────────────────────────────
     // Check PiAPI if PiAPI is primary or fallback
     // ─────────────────────────────────────────────────────────────
-    const rawPiapi = (customKey || process.env.PIAPI_API_KEY || process.env.PIAPI_KEY || '').trim();
+    const dynamicPiapi = await getSetting('PIAPI_API_KEY', process.env.PIAPI_API_KEY);
+    const rawPiapi = (customKey || dynamicPiapi || process.env.PIAPI_KEY || '').trim();
     const piapiKey = rawPiapi.replace(/^Bearer\s+/i, '').replace(/^["']|["']$/g, '').trim();
 
     if (!piapiKey) {
@@ -398,14 +459,26 @@ export async function GET(req: NextRequest) {
         imageUrl = output.image_base64.startsWith('data:') ? output.image_base64 : `data:image/png;base64,${output.image_base64}`;
       }
 
-      let permanentUrl = imageUrl;
-      if (imageUrl && isStorageConfigured()) {
-        try {
-          permanentUrl = await uploadGeneratedAsset(imageUrl, userId, orderId, poseId);
-        } catch (cErr) {
-          console.warn('[task-status] Cloudinary upload failed:', cErr);
-        }
+      if (!imageUrl) {
+        return NextResponse.json({ status: 'failed', error: 'No image data found in PiAPI response', taskId, provider: 'piapi' });
       }
+      const persisted = await persistPermanentGeneratedImage(
+        imageUrl,
+        userId,
+        orderId,
+        poseId,
+        taskId,
+        'piapi'
+      );
+      if (!persisted.ok) {
+        return NextResponse.json({
+          status: 'failed',
+          error: persisted.error,
+          taskId,
+          provider: 'piapi',
+        });
+      }
+      const permanentUrl = persisted.url;
 
       await syncCompletedImageToOrder(orderId, poseId, permanentUrl);
 

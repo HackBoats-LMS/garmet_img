@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { auth } from '@/lib/auth';
 import prisma from '@/lib/prisma';
-import { addPickyProduct, updatePickyProduct, syncPickyProductWithDiff, searchPickyProduct } from '@/lib/picky-assist-push';
+import { addPickyProduct, updatePickyProduct, deletePickyProduct, syncPickyProductWithDiff, searchPickyProduct } from '@/lib/picky-assist-push';
 
 export const dynamic = 'force-dynamic';
 
@@ -18,11 +19,21 @@ async function handleSync(productId?: string | null, stockCode?: string | null, 
     }
   });
 
+  const effectiveAction = action || 'sync';
+
   if (!product) {
+    if (effectiveAction === 'delete') {
+      const rawIdentifier = (stockCode || productId || '').trim();
+      const res = await deletePickyProduct(rawIdentifier);
+      return NextResponse.json({
+        success: res.success,
+        actionTaken: 'deleted',
+        message: res.success ? `Deleted ${rawIdentifier} from Picky Assist` : (res.error || 'Failed to delete from Picky Assist'),
+        details: res,
+      }, { status: res.success ? 200 : 502 });
+    }
     return NextResponse.json({ error: 'Product not found in local database' }, { status: 404 });
   }
-
-  const effectiveAction = action || 'sync';
 
   if (effectiveAction === 'add') {
     const res = await addPickyProduct(product);
@@ -68,6 +79,24 @@ async function handleSync(productId?: string | null, stockCode?: string | null, 
     });
   }
 
+  if (effectiveAction === 'delete') {
+    const res = await deletePickyProduct(product);
+    if (res.success && product.id) {
+      await prisma.product.update({
+        where: { id: product.id },
+        data: { syncedAt: null },
+      }).catch(err => console.warn('Failed to clear syncedAt:', err));
+    }
+    return NextResponse.json({
+      success: res.success,
+      actionTaken: 'deleted',
+      message: res.success
+        ? (res.message || `Deleted product ${product.stockCode} from Picky Assist`)
+        : (res.error || 'Failed to delete product from Picky Assist'),
+      details: res,
+    }, { status: res.success ? 200 : 502 });
+  }
+
   // Default: 'sync' -> Search -> if not exists: Add -> if exists: Diff and Update
   const syncResult = await syncPickyProductWithDiff(product);
   if (syncResult.success && product.id) {
@@ -88,6 +117,11 @@ async function handleSync(productId?: string | null, stockCode?: string | null, 
 
 export async function GET(req: NextRequest) {
   try {
+    const session = await auth();
+    if ((session?.user as any)?.role !== 'admin') {
+      return NextResponse.json({ error: 'Unauthorized: Admin access required' }, { status: 401 });
+    }
+
     const { searchParams } = new URL(req.url);
     const action = searchParams.get('action');
     const productId = searchParams.get('productId');
@@ -132,6 +166,11 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const session = await auth();
+    if ((session?.user as any)?.role !== 'admin') {
+      return NextResponse.json({ error: 'Unauthorized: Admin access required' }, { status: 401 });
+    }
+
     const body = await req.json().catch(() => ({}));
     const { productId, stockCode, action, syncAll, productIds } = body;
 

@@ -1,15 +1,34 @@
-node_modules
-.next
-out
+# Git
 .git
 .gitignore
-.env*
+
+# Environment files with secrets
+.env*.local
+.env
+!.env.example
+
+# Dependencies and caches
+node_modules
 npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# Next.js build output and cache
+.next
+out
 *.tsbuildinfo
+
+# Temporary, test, and audit artifacts
 scratch
 files
+tests
+vitest.config.ts
 app/api/admin/picky-test/*.json
 SAREE-IMAGE-ISSUES.docx
 trial code 1 report.xlsx
 DB_OPTIMIZATION_NOTES.md
 DATABASE_OPTIMIZATION_PLAN.md
+*.log
+.DS_Store
+Thumbs.db

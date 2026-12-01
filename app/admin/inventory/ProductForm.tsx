@@ -15,9 +15,15 @@ import { Button } from '@/app/components/ui/Button';
 import { Card } from '@/app/components/ui/Card';
 import { Input } from '@/app/components/ui/Input';
 import { Textarea } from '@/app/components/ui/Input';
+import dynamic from 'next/dynamic';
 import { useGooglePhotosPicker } from '@/app/hooks/useGooglePhotosPicker';
-import { CollageCreator, CollageInputImage } from '@/app/components/CollageCreator';
+import type { CollageInputImage } from '@/app/components/CollageCreator';
 import { normalizeSizeInventory, SizeInventoryItem, sumSizeInventory } from '@/lib/size-inventory';
+
+const CollageCreator = dynamic(
+  () => import('@/app/components/CollageCreator').then((mod) => mod.CollageCreator),
+  { ssr: false }
+);
 
 // ─── CONSTANTS ───
 
@@ -576,7 +582,7 @@ export function ProductForm({ productId }: Props) {
     success: boolean;
     message: string;
     diff?: any;
-    actionTaken?: 'added' | 'updated' | 'no_change';
+    actionTaken?: 'added' | 'updated' | 'no_change' | 'deleted';
   } | null>(null);
 
   const handleSyncToPickyAssist = async (targetId?: string) => {
@@ -605,6 +611,43 @@ export function ProductForm({ productId }: Props) {
       setPickySyncResult({
         success: false,
         message: err.message || 'Failed to sync with Picky Assist',
+      });
+    } finally {
+      setSyncingPicky(false);
+      setTimeout(() => {
+        setPickySyncResult(null);
+      }, 8000);
+    }
+  };
+
+  const handleDeleteFromPickyAssist = async (targetId?: string) => {
+    const idToSync = targetId || productId;
+    if (!idToSync) return;
+    if (!confirm('Are you sure you want to delete this product from Picky Assist? (This removes the catalog entry from Picky Assist without deleting it from your local database)')) {
+      return;
+    }
+    setSyncingPicky(true);
+    setPickySyncResult(null);
+    try {
+      const res = await fetch('/api/admin/picky-assist/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ productId: idToSync, action: 'delete' }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.message || data.error || `HTTP ${res.status}`);
+      }
+      setPickySyncResult({
+        success: data.success,
+        message: data.message || 'Deleted successfully from Picky Assist',
+        actionTaken: 'deleted',
+      });
+    } catch (err: any) {
+      console.error('Picky delete failed:', err);
+      setPickySyncResult({
+        success: false,
+        message: err.message || 'Failed to delete from Picky Assist',
       });
     } finally {
       setSyncingPicky(false);
@@ -1349,16 +1392,28 @@ export function ProductForm({ productId }: Props) {
         </div>
         <div className="flex items-center gap-3 flex-wrap">
           {isEdit && (
-            <button
-              type="button"
-              onClick={() => handleSyncToPickyAssist()}
-              disabled={syncingPicky || saving}
-              title="Sync this product to Picky Assist (searches first, adds if new, updates diff if changed)"
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border border-cream-border bg-white text-charcoal hover:border-emerald-600 hover:text-emerald-700 transition-all cursor-pointer shadow-xs disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncingPicky ? 'animate-spin text-amber-600' : 'text-emerald-600'}`} />
-              <span>{syncingPicky ? 'Syncing...' : 'Sync to Picky Assist'}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => handleSyncToPickyAssist()}
+                disabled={syncingPicky || saving}
+                title="Sync this product to Picky Assist (searches first, adds if new, updates diff if changed)"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border border-cream-border bg-white text-charcoal hover:border-emerald-600 hover:text-emerald-700 transition-all cursor-pointer shadow-xs disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingPicky ? 'animate-spin text-amber-600' : 'text-emerald-600'}`} />
+                <span>{syncingPicky ? 'Syncing...' : 'Sync to Picky Assist'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDeleteFromPickyAssist()}
+                disabled={syncingPicky || saving}
+                title="Delete this product from Picky Assist catalog"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border border-cream-border bg-white text-charcoal hover:border-red-500 hover:text-red-600 transition-all cursor-pointer shadow-xs disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5 text-red-500" />
+                <span>Delete from Picky</span>
+              </button>
+            </>
           )}
 
           <label className="flex items-center gap-1.5 text-xs text-charcoal cursor-pointer select-none bg-cream-light/60 px-2.5 py-1.5 rounded-lg border border-cream-border">
@@ -1403,6 +1458,11 @@ export function ProductForm({ productId }: Props) {
               {pickySyncResult.actionTaken === 'added' && (
                 <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-600 text-white">
                   NOT FOUND & CREATED NEW IN PICKY
+                </span>
+              )}
+              {pickySyncResult.actionTaken === 'deleted' && (
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-red-600 text-white">
+                  DELETED FROM PICKY
                 </span>
               )}
             </div>
@@ -1932,7 +1992,7 @@ export function ProductForm({ productId }: Props) {
                                     {entry.status.replace('_', ' ')}
                                   </span>
                                   {entry.id !== productId && (
-                                    <a href={`/admin/inventory/${entry.id}`} className="text-accent hover:underline" target="_blank">Edit →</a>
+                                    <a href={`/admin/inventory/${entry.id}`} className="text-accent hover:underline" target="_blank" rel="noopener noreferrer">Edit →</a>
                                   )}
                                 </div>
                               </div>
@@ -2281,7 +2341,7 @@ export function ProductForm({ productId }: Props) {
                       <a
                         href={`/admin/generate?productId=${productId}`}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold shrink-0 transition-colors inline-flex items-center gap-1.5 shadow-2xs"
                       >
                         <ImageIcon className="w-3.5 h-3.5" />
@@ -3415,7 +3475,7 @@ export function ProductForm({ productId }: Props) {
                   )}
                   <a href={`/admin/generate?productId=${productId}`}
                     className="text-[10px] px-2.5 py-1.5 rounded-lg bg-accent text-white font-bold hover:bg-accent/90 transition-all flex items-center gap-1 whitespace-nowrap"
-                    target="_blank" rel="noreferrer">
+                    target="_blank" rel="noopener noreferrer">
                     <ImageIcon className="w-3 h-3 shrink-0" /> Generate Photos
                   </a>
                 </div>
@@ -3435,7 +3495,7 @@ export function ProductForm({ productId }: Props) {
                   <a
                     href={googlePhotosSuccess.albumUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="px-2 py-1 rounded bg-emerald-600 text-white font-bold text-[10px] hover:bg-emerald-700 transition-colors whitespace-nowrap flex items-center gap-1"
                   >
                     <span>Open Album</span>
@@ -3715,7 +3775,7 @@ export function ProductForm({ productId }: Props) {
                 href={cataloguePhotosList[lightboxIndex].imageUrl}
                 download={`catalogue_photo_${lightboxIndex + 1}.jpg`}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
                 title="Download original photo"
               >
@@ -3726,7 +3786,7 @@ export function ProductForm({ productId }: Props) {
               <a
                 href={cataloguePhotosList[lightboxIndex].imageUrl}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
                 title="Open photo URL in new tab"
               >

@@ -31,6 +31,7 @@ export async function POST(req: NextRequest) {
       }
 
       const arrayBuffer = await file.arrayBuffer();
+      // Security: Disable formula execution and raw HTML to prevent SheetJS prototype pollution & formula injection
       const workbook = XLSX.read(arrayBuffer, {
         type: 'array',
         cellFormula: false,

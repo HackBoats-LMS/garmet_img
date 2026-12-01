@@ -6,9 +6,11 @@ import path from 'path';
 import fs from 'fs';
 import prisma from '@/lib/prisma';
 import { auth } from '@/lib/auth';
-import { uploadGeneratedAsset, uploadToStorage, isStorageConfigured } from '@/lib/storage';
+import { uploadGeneratedAsset, uploadToStorage, isStorageConfigured, verifyStorageHealth } from '@/lib/storage';
 import { appendGeneratedImageEntry, mergeGeneratedImagesSafely } from '@/lib/generated-images';
 import { checkRateLimit, getClientIp } from '@/lib/rate-limit';
+import { getSetting } from '@/lib/settings';
+import { getMergedHardcodedTemplate } from '@/lib/hardcoded-templates';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
@@ -21,10 +23,19 @@ function resolveImageToDataUrl(imgStr: string): string | null {
 
   if (imgStr.startsWith('/')) {
     try {
-      const publicPath = path.join(process.cwd(), 'public', imgStr.replace(/^\//, ''));
-      if (fs.existsSync(publicPath)) {
-        const fileBuf = fs.readFileSync(publicPath);
-        const ext = path.extname(publicPath).replace('.', '').toLowerCase();
+      const publicRoot = path.resolve(process.cwd(), 'public');
+      const safeRelative = imgStr.replace(/^\/+/, '');
+      const localPath = path.resolve(publicRoot, safeRelative);
+
+      // Security: Prevent directory traversal outside of public/
+      if (!localPath.startsWith(publicRoot + path.sep) && localPath !== publicRoot) {
+        console.warn('[API /generate] Blocked directory traversal attempt:', imgStr);
+        return null;
+      }
+
+      if (fs.existsSync(localPath)) {
+        const fileBuf = fs.readFileSync(localPath);
+        const ext = path.extname(localPath).replace('.', '').toLowerCase();
         const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
         return `data:${mime};base64,${fileBuf.toString('base64')}`;
       }
@@ -49,6 +60,9 @@ export async function POST(req: NextRequest) {
     }
 
     const session = await auth();
+    if (!session?.user) {
+      return NextResponse.json({ error: 'Unauthorized: Session required' }, { status: 401 });
+    }
     const body = await req.json();
 
     const {
@@ -102,20 +116,8 @@ export async function POST(req: NextRequest) {
 
     const userId = reqUserId || (session?.user as any)?.id || 'anonymous_user';
 
-    // Fetch Template from DB (support both cuid ID and slug like 'saree')
-    const template = templateId ? await (async () => {
-      let t = await prisma.garmentTemplate.findUnique({
-        where: { id: templateId },
-        include: { poses: true }
-      });
-      if (!t) {
-        t = await prisma.garmentTemplate.findFirst({
-          where: { slug: templateId },
-          include: { poses: true }
-        });
-      }
-      return t;
-    })() : null;
+    // Fetch Template from Hardcoded Registry (with DB fallback for legacy records)
+    const template = templateId ? await getMergedHardcodedTemplate(templateId) : null;
 
     // Robust Pose Lookup: by ID, by Name, by Preview URL, or static fallback
     const incomingPoseName = (body.poseName || '').trim();
@@ -211,7 +213,8 @@ export async function POST(req: NextRequest) {
     // Sends ALL fabric images + model face directly to Gemini
     // Gemini natively understands multiple images — no Cloudinary needed!
     // ─────────────────────────────────────────────────────────────
-    const rawKieKey = (process.env.KIE_API_KEY || process.env.PIAPI_API_KEY || '').trim();
+    const dynamicKieKey = await getSetting('KIE_API_KEY', process.env.KIE_API_KEY);
+    const rawKieKey = (dynamicKieKey || process.env.PIAPI_API_KEY || '').trim();
     const kieApiKeyBearer = rawKieKey.replace(/^Bearer\s+/i, '').replace(/^["']|["']$/g, '').trim();
 
     if (!kieApiKeyBearer) {
@@ -666,7 +669,9 @@ MANDATORY: Follow these user corrections precisely. Ensure referenced swatches (
                 effectiveModelFaceUrl = byName.imageUrl;
               }
             }
-          } catch (e) {}
+          } catch (modelErr) {
+            console.warn('[API /generate] Model lookup by name note:', modelErr);
+          }
         }
       }
 
@@ -747,6 +752,22 @@ MANDATORY: Follow these user corrections precisely. Ensure referenced swatches (
       console.log('======================================================================');
     } else {
       console.log(`[app/api/generate/route.ts] Standard non-saree pipeline active`);
+    }
+
+    if (!body.allowTemporaryStorage) {
+      const storageHealth = await verifyStorageHealth(false);
+      if (!storageHealth.ok) {
+        return NextResponse.json(
+          {
+            error:
+              storageHealth.error ||
+              'Permanent storage (Cloudflare R2) is not configured or unreachable. Configure R2 environment variables on the server before generating.',
+            storageError: true,
+            missingEnvVars: storageHealth.missingEnvVars,
+          },
+          { status: 503 }
+        );
+      }
     }
 
     const endpoint = 'https://api.kie.ai/api/v1/jobs/createTask';
@@ -867,7 +888,9 @@ MANDATORY: Follow these user corrections precisely. Ensure referenced swatches (
             if (parsedRj?.resultUrls?.[0]) {
               finalImageUrl = parsedRj.resultUrls[0];
             }
-          } catch { }
+          } catch (rjErr) {
+            console.warn('[API /generate] Could not parse resultJson payload:', rjErr);
+          }
         }
 
         if (!finalImageUrl) {
@@ -920,7 +943,15 @@ MANDATORY: Follow these user corrections precisely. Ensure referenced swatches (
           let permanentUrl = finalImageUrl;
           const isKieTemp = finalImageUrl.includes('tempfile') || finalImageUrl.includes('aiquickdraw') || finalImageUrl.includes('kie.ai');
 
-          if (isStorageConfigured()) {
+          if (!isStorageConfigured()) {
+            if (isKieTemp) {
+              return NextResponse.json({
+                error: 'Permanent storage (Cloudflare R2 / Cloudinary) is not configured on the server. Refusing to save temporary Kie.ai URL that will expire.',
+                storageError: true,
+                taskId,
+              }, { status: 503 });
+            }
+          } else {
             let uploadSuccess = false;
             for (let rAttempt = 1; rAttempt <= 3; rAttempt++) {
               try {

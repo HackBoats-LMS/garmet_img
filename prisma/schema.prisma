@@ -156,9 +156,15 @@ model Product {
   @@index([status, categoryId])
   @@index([status, subCategoryId])
   @@index([status, updatedAt])
+  @@index([status, createdAt])
+  @@index([createdAt])
   @@index([categoryId, updatedAt])
   @@index([subCategoryId, updatedAt])
   @@index([retailPrice])
+  @@index([syncedAt])
+  @@index([status, quantity])
+  @@index([clothType])
+  @@index([color])
 }
 
 model InventoryLog {
@@ -409,6 +415,15 @@ enum EventType {
   PUJA_CEREMONY
   FAMILY_FUNCTION
   OTHER
+}
+
+model SystemSetting {
+  key         String   @id
+  value       String
+  isSecret    Boolean  @default(true)
+  category    String   @default("general")
+  description String?
+  updatedAt   DateTime @updatedAt
 }
 
 model PickyAssistOrderLog {
