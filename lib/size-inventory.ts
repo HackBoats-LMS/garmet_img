@@ -391,7 +391,19 @@ export function consolidateSpreadsheetRows<T extends {
       }
 
       for (const [k, v] of Object.entries(r)) {
-        if (((primary as any)[k] === null || (primary as any)[k] === undefined || (primary as any)[k] === '') && v !== null && v !== undefined && v !== '') {
+        if (k === 'presentFields' && Array.isArray(v)) {
+          const existingFields = Array.isArray((primary as any).presentFields) ? (primary as any).presentFields : [];
+          (primary as any).presentFields = Array.from(new Set([...existingFields, ...v]));
+          continue;
+        }
+        const curVal = (primary as any)[k];
+        if (k === 'retailPrice' || k === 'dealerPrice' || k === 'unitPrice') {
+          if ((curVal === null || curVal === undefined || (typeof curVal === 'number' && curVal <= 0)) && typeof v === 'number' && v > 0) {
+            (primary as any)[k] = v;
+          }
+          continue;
+        }
+        if ((curVal === null || curVal === undefined || curVal === '') && v !== null && v !== undefined && v !== '') {
           (primary as any)[k] = v;
         }
       }

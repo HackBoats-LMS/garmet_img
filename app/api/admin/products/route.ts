@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { Prisma } from '@prisma/client';
 import prisma from '@/lib/prisma';
 import { auth } from '@/lib/auth';
 import { addPickyProduct } from '@/lib/picky-assist-push';
@@ -10,6 +11,10 @@ function generateFriendlyCode(categorySlug: string, color: string | null | undef
   return parts.join('-');
 }
 
+const MISSING_RETAIL_PRICE_WHERE: Prisma.ProductWhereInput = {
+  OR: [{ retailPrice: null }, { retailPrice: { lte: 0 } }],
+};
+
 // GET /api/admin/products
 export async function GET(req: NextRequest) {
   try {
@@ -19,66 +24,109 @@ export async function GET(req: NextRequest) {
     }
 
     const { searchParams } = req.nextUrl;
-    const search = searchParams.get('search') || '';
+    const search = (searchParams.get('search') || '').trim();
     const categoryId = searchParams.get('categoryId') || '';
     const subCategoryId = searchParams.get('subCategoryId') || '';
     const status = searchParams.get('status') || '';
-    const page = parseInt(searchParams.get('page') || '1');
-    const limit = parseInt(searchParams.get('limit') || '30');
+    const retailPriceParam = searchParams.get('retailPrice') || '';
+    const withoutRetailParam = searchParams.get('withoutRetailPrice') || '';
+    const missingPriceParam = searchParams.get('missingPrice') || '';
+    const page = Math.max(1, parseInt(searchParams.get('page') || '1') || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(searchParams.get('limit') || '30') || 30));
     const cursorId = searchParams.get('cursor'); // CUID cursor (time-ordered)
     const skip = (page - 1) * limit;
 
-    const where: any = {};
+    const andConditions: Prisma.ProductWhereInput[] = [];
     if (search) {
-      where.OR = [
-        { stockCode: { contains: search, mode: 'insensitive' } },
-        { code1: { contains: search, mode: 'insensitive' } },
-        { productName: { contains: search, mode: 'insensitive' } },
-        { color: { contains: search, mode: 'insensitive' } },
-        { clothType: { contains: search, mode: 'insensitive' } },
-        { productCode: { contains: search, mode: 'insensitive' } },
-        { tags: { has: search } },
-      ];
+      andConditions.push({
+        OR: [
+          { stockCode: { contains: search, mode: 'insensitive' } },
+          { code1: { contains: search, mode: 'insensitive' } },
+          { productName: { contains: search, mode: 'insensitive' } },
+          { color: { contains: search, mode: 'insensitive' } },
+          { clothType: { contains: search, mode: 'insensitive' } },
+          { productCode: { contains: search, mode: 'insensitive' } },
+          { tags: { has: search } },
+        ],
+      });
     }
     if (categoryId === 'uncategorized' || categoryId === 'null') {
-      where.categoryId = null;
+      andConditions.push({ categoryId: null });
     } else if (categoryId) {
-      where.categoryId = categoryId;
+      andConditions.push({ categoryId });
     }
-    if (subCategoryId) where.subCategoryId = subCategoryId;
-    if (status) where.status = status;
+    if (subCategoryId) {
+      andConditions.push({ subCategoryId });
+    }
+    if (status) {
+      andConditions.push({ status: status as any });
+    }
+
+    const effectiveRetailFilter =
+      retailPriceParam ||
+      (withoutRetailParam === 'true' || missingPriceParam === 'true'
+        ? 'missing'
+        : missingPriceParam === 'false'
+        ? 'has'
+        : '');
+
+    if (effectiveRetailFilter === 'missing') {
+      andConditions.push(MISSING_RETAIL_PRICE_WHERE);
+    } else if (effectiveRetailFilter === 'has') {
+      andConditions.push({ retailPrice: { gt: 0 } });
+    }
+
+    const where: Prisma.ProductWhereInput = andConditions.length > 0 ? { AND: andConditions } : {};
 
     // Use cursor pagination if cursor provided, otherwise fall back to offset
     const useCursor = !!cursorId;
     const take = limit + 1;
 
-    let products;
-    if (useCursor) {
-      products = await prisma.product.findMany({
-        where,
-        include: {
-          category: { select: { id: true, name: true, slug: true } },
-          subCategory: { select: { id: true, name: true, slug: true } },
-          _count: { select: { inventoryLogs: true } },
-        },
-        orderBy: { id: 'desc' },
-        cursor: { id: cursorId },
-        take,
-      });
-    } else {
-      products = await prisma.product.findMany({
-        where,
-        include: {
-          category: { select: { id: true, name: true, slug: true } },
-          subCategory: { select: { id: true, name: true, slug: true } },
-          _count: { select: { inventoryLogs: true } },
-        },
-        orderBy: { id: 'desc' },
-        skip,
-        take: limit,
-      });
-    }
-    const total = await prisma.product.count({ where });
+    const productSelect = {
+      id: true,
+      stockCode: true,
+      code1: true,
+      productName: true,
+      color: true,
+      clothType: true,
+      retailPrice: true,
+      unitPrice: true,
+      dealerPrice: true,
+      quantity: true,
+      length_Size: true,
+      sizeInventory: true,
+      kurtaLength: true,
+      pantStyle: true,
+      reservedQty: true,
+      soldQty: true,
+      status: true,
+      coverImageUrl: true,
+      generatedImages: true,
+      updatedAt: true,
+      category: { select: { id: true, name: true, slug: true } },
+      subCategory: { select: { id: true, name: true, slug: true } },
+    } satisfies Prisma.ProductSelect;
+
+    const [products, total, uncategorizedCount, missingRetailCount] = await Promise.all([
+      useCursor
+        ? prisma.product.findMany({
+            where,
+            select: productSelect,
+            orderBy: { id: 'desc' },
+            cursor: { id: cursorId },
+            take,
+          })
+        : prisma.product.findMany({
+            where,
+            select: productSelect,
+            orderBy: { id: 'desc' },
+            skip,
+            take: limit,
+          }),
+      prisma.product.count({ where }),
+      prisma.product.count({ where: { categoryId: null } }),
+      prisma.product.count({ where: MISSING_RETAIL_PRICE_WHERE }),
+    ]);
 
     // Determine if there's a next page
     const hasNextPage = products.length > limit;
@@ -91,19 +139,22 @@ export async function GET(req: NextRequest) {
     }
 
     const formattedProducts = items.map((p) => {
-      const genObj = (p.generatedImages as Record<string, any>) || {};
-      const sortedGenList = Object.entries(genObj)
-        .sort(([, a]: any, [, b]: any) => (a.order ?? 0) - (b.order ?? 0))
-        .map(([, img]: any) => img.imageUrl)
-        .filter(Boolean);
-
       let cover = p.coverImageUrl;
-      if ((!cover || cover.includes('tempfile')) && sortedGenList.length > 0) {
-        cover = sortedGenList[0];
+      if (!cover || cover.includes('tempfile')) {
+        const genObj = (p.generatedImages as Record<string, any>) || {};
+        const sortedGenList = Object.entries(genObj)
+          .sort(([, a]: any, [, b]: any) => (a?.order ?? 0) - (b?.order ?? 0))
+          .map(([, img]: any) => (typeof img === 'string' ? img : img?.imageUrl))
+          .filter(Boolean);
+        if (sortedGenList.length > 0) {
+          cover = sortedGenList[0];
+        }
       }
 
+      const { generatedImages: _gen, ...rest } = p;
+
       return {
-        ...p,
+        ...rest,
         title: p.productName,
         friendlyCode: p.code1,
         price: p.retailPrice ?? p.unitPrice,
@@ -113,12 +164,11 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    const uncategorizedCount = await prisma.product.count({ where: { categoryId: null } });
-
-    return NextResponse.json({ 
-      products: formattedProducts, 
-      total, 
+    return NextResponse.json({
+      products: formattedProducts,
+      total,
       uncategorizedCount,
+      missingRetailCount,
       nextCursor,
       hasNextPage,
       limit,

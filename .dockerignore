@@ -1,0 +1,15 @@
+node_modules
+.next
+out
+.git
+.gitignore
+.env*
+npm-debug.log*
+*.tsbuildinfo
+scratch
+files
+app/api/admin/picky-test/*.json
+SAREE-IMAGE-ISSUES.docx
+trial code 1 report.xlsx
+DB_OPTIMIZATION_NOTES.md
+DATABASE_OPTIMIZATION_PLAN.md

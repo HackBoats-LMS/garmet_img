@@ -1,50 +1,53 @@
 import * as XLSX from 'xlsx';
 
 export const FIELD_MATCHERS: Record<string, string[]> = {
-  id: ['id', '_id', 'itemid', 'dbid'],
+  id: ['id', 'itemid', 'dbid'],
   stockCode: [
     'stockcode', 'stockno', 'stockid', 'sku', 'itemcode', 'itemno',
     'barcode', 'barcode1', 'barcodeno', 'productid'
   ],
   code1: [
-    'newcodegenerated', 'newcode', 'code1', 'code', 'altcode',
-    'friendlycode', 'itemalias'
+    'newcodegenerated', 'newcode', 'code1', 'altcode',
+    'friendlycode', 'itemalias', 'code'
   ],
   productCode: [
-    'designnumber', 'designno', 'designnum', 'design', 'productcode',
-    'styleno', 'stylecode', 'modelno', 'itemdesign'
+    'designnumber', 'designno', 'designnum', 'productcode',
+    'styleno', 'stylecode', 'modelno', 'itemdesign', 'design'
   ],
   productName: [
-    'productname', 'itemname', 'title', 'name', 'producttitle',
-    'itemdescription', 'articlename'
+    'productname', 'itemname', 'producttitle', 'articlename',
+    'title', 'name', 'itemdescription'
   ],
   length_Size: [
-    'lengthsize', 'size', 'sizes', 'dimension', 'dimensions'
+    'lengthsize', 'sizes', 'size', 'dimensions', 'dimension'
   ],
   quantity: [
-    'qty', 'quantity', 'stock', 'units', 'pieces', 'pcs',
-    'stockqty', 'inventory', 'totalqty'
+    'qty', 'quantity', 'stockqty', 'totalqty', 'pieces', 'pcs',
+    'units', 'stock', 'inventory'
   ],
   dealerPrice: [
-    'wholesaleprice', 'dealerprice', 'wholesale', 'dealer',
-    'wp', 'dp', 'trade_price'
+    'dealerprice', 'wholesaleprice', 'dealerrate', 'wholesalerate',
+    'dealeramt', 'wholesaleamt', 'wholesaledealer', 'dealerwholesale',
+    'b2bprice', 'tradeprice', 'dealer', 'wholesale', 'dp', 'wp'
   ],
   retailPrice: [
-    'retailprice', 'mrp', 'sellingprice', 'sp', 'price',
-    'sale_price', 'listprice'
+    'retailprice', 'retailrate', 'retailmrp', 'retailamt', 'retailamount',
+    'mrpprice', 'mrprate', 'mrp', 'sellingprice', 'sellingrate',
+    'saleprice', 'salesprice', 'salerate', 'customerprice', 'listprice',
+    'rsp', 'retail', 'sp', 'price'
   ],
   unitPrice: [
-    'unitprice', 'costprice', 'cp', 'cost', 'purchaseprice',
-    'buyingprice'
+    'unitprice', 'costprice', 'purchaseprice', 'buyingprice',
+    'baseprice', 'costrate', 'cost', 'cp'
   ],
   color: [
-    'colour', 'color', 'shade', 'colors', 'colours', 'colorname'
+    'colour', 'color', 'colorname', 'shade', 'colors', 'colours'
   ],
   clothType: [
-    'fabric', 'clothtype', 'material', 'fabrictype', 'quality'
+    'fabric', 'clothtype', 'fabrictype', 'material', 'quality'
   ],
   embroideryType: [
-    'embroiderytype', 'embroidery', 'work', 'worktype'
+    'embroiderytype', 'embroidery', 'worktype', 'work'
   ],
   cutStyle: [
     'cutstyle', 'pattern', 'style'
@@ -74,16 +77,78 @@ export const FIELD_MATCHERS: Record<string, string[]> = {
 };
 
 export function normalizeKey(str: any): string {
-  return String(str || '').trim().toLowerCase().replace(/[\s_\-#]+/g, '');
+  return String(str || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\((?:inr|rs\.?|usd|₹|\$)\)/gi, '')
+    .replace(/[\s_\-#.:/\\()₹$*]+/g, '');
+}
+
+const EXACT_HEADER_INDEX = (() => {
+  const index = new Map<string, { field: string; rank: number }>();
+  for (const [field, keywords] of Object.entries(FIELD_MATCHERS)) {
+    keywords.forEach((kw, rank) => {
+      const cleanKw = normalizeKey(kw);
+      if (cleanKw && !index.has(cleanKw)) {
+        index.set(cleanKw, { field, rank });
+      }
+    });
+  }
+  return index;
+})();
+
+function resolveHeaderMatch(colName: string): { field: string; rank: number } | null {
+  const norm = normalizeKey(colName);
+  if (!norm) return null;
+
+  const exact = EXACT_HEADER_INDEX.get(norm);
+  if (exact) return exact;
+
+  // Handle SheetJS duplicate-header suffixes like "RetailPrice_1" or "Dealer Price 2"
+  const dedupedRaw = String(colName || '').replace(/[\s_.-]+\d+$/, '');
+  const dedupedNorm = normalizeKey(dedupedRaw);
+  if (dedupedNorm && dedupedNorm !== norm) {
+    const suffixMatch = EXACT_HEADER_INDEX.get(dedupedNorm);
+    if (suffixMatch) return { field: suffixMatch.field, rank: suffixMatch.rank + 100 };
+  }
+
+  // Token fallback for compound price headers without cross-contaminating Retail vs Dealer vs Cost
+  const words = String(colName || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const isCopyColumn =
+    words.includes('whatsapp') ||
+    words.includes('caption') ||
+    words.includes('title') ||
+    words.includes('description');
+
+  if (!isCopyColumn && words.some(w => w === 'price' || w === 'rate' || w === 'mrp' || w === 'amt' || w === 'amount')) {
+    const hasRetail = words.some(w => w === 'retail' || w === 'mrp' || w === 'selling' || w === 'sale' || w === 'sales' || w === 'customer' || w === 'b2c' || w === 'list');
+    const hasDealer = words.some(w => w === 'dealer' || w === 'wholesale' || w === 'trade' || w === 'b2b');
+    const hasCost = words.some(w => w === 'cost' || w === 'purchase' || w === 'buying' || w === 'unit' || w === 'base');
+
+    if (hasRetail && !hasDealer && !hasCost) return { field: 'retailPrice', rank: 200 };
+    if (hasDealer && !hasRetail && !hasCost) return { field: 'dealerPrice', rank: 200 };
+    if (hasCost && !hasRetail && !hasDealer) return { field: 'unitPrice', rank: 200 };
+  }
+
+  return null;
 }
 
 export function parseNumeric(val: any): number | null {
   if (val === null || val === undefined || val === '') return null;
-  if (typeof val === 'number') return isNaN(val) ? null : val;
-  const cleaned = String(val).replace(/[^0-9.-]+/g, '');
-  if (!cleaned || cleaned === '-' || cleaned === '.') return null;
-  const num = parseFloat(cleaned);
-  return isNaN(num) ? null : num;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  const str = String(val).trim();
+  if (!str || str === '-' || str === '--' || /^n\/?a$/i.test(str)) return null;
+  const cleaned = str.replace(/,/g, '').replace(/([a-z])\./gi, '$1');
+  const match = cleaned.match(/-?\d+(?:\.\d+)?|\.\d+/);
+  if (!match) return null;
+  const num = parseFloat(match[0]);
+  return Number.isFinite(num) ? num : null;
 }
 
 export function parseInteger(val: any, fallback = 0): number {
@@ -92,24 +157,28 @@ export function parseInteger(val: any, fallback = 0): number {
 }
 
 /**
- * Scans the first 15 rows of a worksheet to detect the true header row,
- * skipping blank lines, company headers, or report banners.
+ * Scans up to the first 25 rows of a worksheet to detect the true header row
+ * using best distinct field match count, skipping blank lines or report banners.
  */
 export function parseSheetSmart(sheet: XLSX.WorkSheet): Record<string, any>[] {
   const rawRows: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
   if (!rawRows || rawRows.length === 0) return [];
 
-  const allKeywords = Object.values(FIELD_MATCHERS).flat();
-
   let headerRowIdx = 0;
-  for (let i = 0; i < Math.min(rawRows.length, 15); i++) {
+  let bestScore = -1;
+
+  for (let i = 0; i < Math.min(rawRows.length, 25); i++) {
     const row = rawRows[i];
     if (!Array.isArray(row)) continue;
-    const rowTexts = row.map(cell => normalizeKey(cell));
-    const matches = rowTexts.filter(cell => cell && allKeywords.includes(cell));
-    if (matches.length >= 2) {
+    const matchedFields = new Set<string>();
+    for (const cell of row) {
+      const m = resolveHeaderMatch(String(cell || ''));
+      if (m) matchedFields.add(m.field);
+    }
+    const score = matchedFields.size;
+    if (score >= 2 && score > bestScore) {
+      bestScore = score;
       headerRowIdx = i;
-      break;
     }
   }
 
@@ -143,22 +212,29 @@ export interface MappedProduct {
   shopifyTitle: string | null;
   whatsappCatalogueTitle: string | null;
   sizeInventory?: Record<string, any> | null;
+  presentFields?: string[];
 }
 
 /**
  * Normalizes a raw spreadsheet row into a typed product payload.
+ * Header priority is evaluated strictly by header name & specificity so
+ * changing Excel column order never shifts Retail Price into Dealer Price.
  */
 export function mapSpreadsheetRow(row: Record<string, any>): MappedProduct {
   const mapped: Record<string, any> = {};
+  const mappedRanks: Record<string, number> = {};
+  const presentFieldsSet = new Set<string>();
 
   for (const [colName, val] of Object.entries(row)) {
+    const match = resolveHeaderMatch(colName);
+    if (!match) continue;
+    presentFieldsSet.add(match.field);
+
     if (val === '' || val === undefined || val === null) continue;
-    const norm = normalizeKey(colName);
-    for (const [field, keywords] of Object.entries(FIELD_MATCHERS)) {
-      if (keywords.includes(norm) && !mapped[field]) {
-        mapped[field] = val;
-        break;
-      }
+    const prevRank = mappedRanks[match.field];
+    if (prevRank === undefined || match.rank < prevRank) {
+      mapped[match.field] = val;
+      mappedRanks[match.field] = match.rank;
     }
   }
 
@@ -204,5 +280,6 @@ export function mapSpreadsheetRow(row: Record<string, any>): MappedProduct {
     facebookCaption: mapped.facebookCaption ? String(mapped.facebookCaption) : null,
     shopifyTitle: mapped.shopifyTitle ? String(mapped.shopifyTitle) : null,
     whatsappCatalogueTitle: mapped.whatsappCatalogueTitle ? String(mapped.whatsappCatalogueTitle) : null,
+    presentFields: Array.from(presentFieldsSet),
   };
 }

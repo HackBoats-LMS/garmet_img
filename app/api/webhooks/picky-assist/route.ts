@@ -90,7 +90,7 @@ async function handleWebhook(req: NextRequest) {
       responseStatus: status,
       mappingResult: processResult,
     };
-    saveRequest(recorded);
+    await saveRequest(recorded);
   } catch (err) {
     console.error('[Picky Assist Webhook] Failed to save to logStore:', err);
   }

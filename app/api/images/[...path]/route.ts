@@ -53,13 +53,17 @@ export async function GET(
       return NextResponse.json({ error: 'Image path required' }, { status: 400 });
     }
 
-    // 1. Try to fetch from Cloudflare R2 (checks images and models buckets)
+    // 1. Try to fetch from Cloudflare R2 (checks images, models, and generated buckets)
     if (s3Client) {
+      const generatedBucket = process.env.R2_GENERATED_BUCKET || process.env.R2_BUCKET_NAME || 'generatedimages';
+      const modelsBucket = process.env.R2_MODELS_BUCKET || 'models';
       const bucketsToCheck = key.includes('models')
-        ? [process.env.R2_MODELS_BUCKET || 'models', BUCKET_NAME]
-        : [BUCKET_NAME, process.env.R2_MODELS_BUCKET || 'models'];
+        ? [modelsBucket, BUCKET_NAME, generatedBucket]
+        : key.includes('coutureai/')
+        ? [generatedBucket, BUCKET_NAME, modelsBucket]
+        : [BUCKET_NAME, generatedBucket, modelsBucket];
 
-      for (const bucket of bucketsToCheck) {
+      for (const bucket of Array.from(new Set(bucketsToCheck))) {
         try {
           const s3Res = await s3Client.send(
             new GetObjectCommand({
@@ -76,6 +80,8 @@ export async function GET(
               headers: {
                 'Content-Type': contentType,
                 'Cache-Control': 'public, max-age=31536000, immutable',
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Allow-Methods': 'GET, OPTIONS',
               },
             });
           }
@@ -103,6 +109,8 @@ export async function GET(
         headers: {
           'Content-Type': contentType,
           'Cache-Control': 'public, max-age=31536000, immutable',
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, OPTIONS',
         },
       });
     }

@@ -59,11 +59,20 @@ export default function AdminInventoryPage() {
 
   // Filters
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [categoryId, setCategoryId] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [retailPriceFilter, setRetailPriceFilter] = useState<'' | 'missing' | 'has'>('');
   const [uncategorizedCount, setUncategorizedCount] = useState<number | null>(null);
+  const [missingRetailCount, setMissingRetailCount] = useState<number | null>(null);
   const [page, setPage] = useState(1);
   const limit = 20;
+  const fetchAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search), 250);
+    return () => clearTimeout(t);
+  }, [search]);
 
   // Quick qty edit
   const [editingQty, setEditingQty] = useState<string | null>(null);
@@ -190,8 +199,10 @@ export default function AdminInventoryPage() {
         }
       }
 
+      const missingRetailInBatch = validProducts.filter(p => p.retailPrice == null || p.retailPrice <= 0).length;
+
       setImportResult({
-        message: `Import complete — ${totalCreated} created, ${totalUpdated} updated, ${totalSkipped} skipped${allErrors.length > 0 ? ` (${allErrors.length} warnings)` : ''}`,
+        message: `Import complete — ${totalCreated} created, ${totalUpdated} updated, ${totalSkipped} skipped${missingRetailInBatch > 0 ? ` • ${missingRetailInBatch} without retail price` : ''}${allErrors.length > 0 ? ` (${allErrors.length} warnings)` : ''}`,
         success: true,
       });
       fetchProducts();
@@ -206,16 +217,23 @@ export default function AdminInventoryPage() {
   };
 
   const fetchProducts = useCallback(async () => {
+    if (fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+
     setLoading(true);
     try {
       const params = new URLSearchParams();
-      if (search) params.set('search', search);
+      if (debouncedSearch) params.set('search', debouncedSearch);
       if (categoryId) params.set('categoryId', categoryId);
       if (statusFilter) params.set('status', statusFilter);
+      if (retailPriceFilter) params.set('retailPrice', retailPriceFilter);
       params.set('page', String(page));
       params.set('limit', String(limit));
 
-      const res = await fetch(`/api/admin/products?${params}`);
+      const res = await fetch(`/api/admin/products?${params}`, { signal: controller.signal });
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || `HTTP ${res.status}`);
@@ -226,15 +244,21 @@ export default function AdminInventoryPage() {
       if (typeof data.uncategorizedCount === 'number') {
         setUncategorizedCount(data.uncategorizedCount);
       }
+      if (typeof data.missingRetailCount === 'number') {
+        setMissingRetailCount(data.missingRetailCount);
+      }
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       console.error('Fetch products error:', err);
       setFetchError(err.message || 'Failed to load products');
       setProducts([]);
       setTotal(0);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
-  }, [search, categoryId, statusFilter, page]);
+  }, [debouncedSearch, categoryId, statusFilter, retailPriceFilter, page]);
 
   useEffect(() => {
     fetch('/api/admin/categories').then(async r => {
@@ -245,8 +269,12 @@ export default function AdminInventoryPage() {
   }, []);
 
   useEffect(() => {
-    const t = setTimeout(fetchProducts, 300);
-    return () => clearTimeout(t);
+    fetchProducts();
+    return () => {
+      if (fetchAbortRef.current) {
+        fetchAbortRef.current.abort();
+      }
+    };
   }, [fetchProducts]);
 
   const handleQuickQtyUpdate = async (productId: string, newQty: number) => {
@@ -687,19 +715,29 @@ export default function AdminInventoryPage() {
       </div>
 
       {/* Search + Filter Row */}
-      <div className="flex flex-col sm:flex-row gap-3 items-center">
-        <div className="relative flex-1 max-w-sm">
+      <div className="flex flex-wrap gap-2.5 items-center">
+        <div className="relative flex-1 min-w-[220px] max-w-sm">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-charcoal-muted" />
           <input
             suppressHydrationWarning
-            className="w-full pl-9 pr-4 py-2.5 rounded-xl border border-cream-border bg-white text-sm text-charcoal focus:outline-none focus:border-accent focus:ring-2 focus:ring-accent/20"
+            className="w-full pl-9 pr-8 py-2.5 rounded-xl border border-cream-border bg-white text-sm text-charcoal focus:outline-none focus:border-accent focus:ring-2 focus:ring-accent/20"
             placeholder="Search by code, title, tag, colour..."
             value={search}
             onChange={e => { setSearch(e.target.value); setPage(1); }}
           />
+          {search && (
+            <button
+              type="button"
+              onClick={() => { setSearch(''); setDebouncedSearch(''); setPage(1); }}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-charcoal-muted hover:text-charcoal cursor-pointer"
+              title="Clear search"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <select
             value={categoryId}
             onChange={e => { setCategoryId(e.target.value); setPage(1); }}
@@ -742,7 +780,11 @@ export default function AdminInventoryPage() {
         <select
           value={statusFilter}
           onChange={e => { setStatusFilter(e.target.value); setPage(1); }}
-          className="px-3 py-2.5 rounded-xl border border-cream-border bg-white text-sm text-charcoal focus:outline-none focus:border-accent cursor-pointer"
+          className={`px-3 py-2.5 rounded-xl border text-sm cursor-pointer transition-colors focus:outline-none focus:border-accent ${
+            statusFilter
+              ? 'border-accent bg-accent-bg/30 text-charcoal font-semibold'
+              : 'border-cream-border bg-white text-charcoal'
+          }`}
         >
           <option value="">All Status</option>
           <option value="ACTIVE">In Stock</option>
@@ -751,12 +793,72 @@ export default function AdminInventoryPage() {
           <option value="ARCHIVED">Archived</option>
         </select>
 
+        {/* Retail Price Filter */}
+        <div className="flex items-center gap-2 flex-wrap">
+          <select
+            value={retailPriceFilter}
+            onChange={e => { setRetailPriceFilter(e.target.value as any); setPage(1); }}
+            aria-label="Filter by retail price"
+            className={`px-3 py-2.5 rounded-xl border text-sm cursor-pointer transition-colors focus:outline-none focus:border-accent ${
+              retailPriceFilter === 'missing'
+                ? 'border-rose-400 bg-rose-50 text-rose-900 font-semibold ring-2 ring-rose-300/40'
+                : retailPriceFilter === 'has'
+                ? 'border-emerald-400 bg-emerald-50 text-emerald-900 font-semibold'
+                : 'border-cream-border bg-white text-charcoal'
+            }`}
+          >
+            <option value="">All Retail Prices</option>
+            <option value="missing">
+              Without Retail Price{missingRetailCount !== null ? ` (${missingRetailCount})` : ''}
+            </option>
+            <option value="has">Has Retail Price</option>
+          </select>
+
+          {missingRetailCount !== null && missingRetailCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setRetailPriceFilter(retailPriceFilter === 'missing' ? '' : 'missing');
+                setPage(1);
+              }}
+              title={retailPriceFilter === 'missing' ? 'Show all prices' : 'Show products without a retail price'}
+              className={`px-3 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
+                retailPriceFilter === 'missing'
+                  ? 'bg-rose-600 text-white border-rose-700 shadow-sm'
+                  : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100 hover:border-rose-300'
+              }`}
+            >
+              <span>₹0</span>
+              <span>{missingRetailCount} No Retail</span>
+              {retailPriceFilter === 'missing' && <span className="text-[10px] bg-black/20 px-1 rounded font-normal">Active ✕</span>}
+            </button>
+          )}
+        </div>
+
+        {(search || categoryId || statusFilter || retailPriceFilter) && (
+          <button
+            type="button"
+            onClick={() => {
+              setSearch('');
+              setDebouncedSearch('');
+              setCategoryId('');
+              setStatusFilter('');
+              setRetailPriceFilter('');
+              setPage(1);
+            }}
+            className="inline-flex items-center gap-1 px-3 py-2.5 rounded-xl border border-red-200 bg-red-50 text-xs font-bold text-red-700 hover:bg-red-100 transition-colors cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+            Reset
+          </button>
+        )}
+
         <button
           onClick={fetchProducts}
           className="p-2.5 rounded-xl border border-cream-border bg-white text-charcoal-muted hover:text-charcoal hover:border-accent/40 transition-colors cursor-pointer"
           title="Refresh"
         >
-          <RefreshCw className="w-4 h-4" />
+          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
         </button>
       </div>
 
@@ -773,12 +875,12 @@ export default function AdminInventoryPage() {
             <div>
               <p className="font-display text-base font-bold text-charcoal">No products found</p>
               <p className="text-xs text-charcoal-muted mt-1">
-                {search || categoryId || statusFilter
+                {search || categoryId || statusFilter || retailPriceFilter
                   ? 'Try clearing filters'
                   : 'Add your first product to get started'}
               </p>
             </div>
-            {!search && !categoryId && !statusFilter && (
+            {!search && !categoryId && !statusFilter && !retailPriceFilter && (
               <Link href="/admin/inventory/new">
                 <Button size="md" className="mt-2">
                   <Plus className="w-4 h-4" /> Add First Product
@@ -894,17 +996,30 @@ export default function AdminInventoryPage() {
 
                       {/* Price */}
                       <td className="px-4 py-4">
-                        {(product.retailPrice != null || product.price != null || product.unitPrice != null) ? (
+                        {product.retailPrice != null && product.retailPrice > 0 ? (
                           <div>
                             <p className="text-sm font-bold text-charcoal">
-                              ₹{(product.retailPrice ?? product.price ?? product.unitPrice)?.toLocaleString('en-IN')}
+                              ₹{product.retailPrice.toLocaleString('en-IN')}
                             </p>
-                            {product.unitPrice != null && (product.retailPrice ?? product.price) != null && product.unitPrice !== (product.retailPrice ?? product.price) && (
+                            {product.dealerPrice != null && product.dealerPrice > 0 && (
+                              <p className="text-[10px] text-charcoal-muted">Dealer: ₹{product.dealerPrice.toLocaleString('en-IN')}</p>
+                            )}
+                            {product.unitPrice != null && product.unitPrice > 0 && product.unitPrice !== product.retailPrice && (
                               <p className="text-[10px] text-charcoal-muted">Cost: ₹{product.unitPrice.toLocaleString('en-IN')}</p>
                             )}
                           </div>
                         ) : (
-                          <span className="text-[10px] text-charcoal-light italic">—</span>
+                          <div className="space-y-0.5">
+                            <span className="inline-block px-2 py-0.5 rounded-md bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-bold whitespace-nowrap">
+                              No Retail Price
+                            </span>
+                            {product.dealerPrice != null && product.dealerPrice > 0 && (
+                              <p className="text-[10px] text-charcoal-muted">Dealer: ₹{product.dealerPrice.toLocaleString('en-IN')}</p>
+                            )}
+                            {product.unitPrice != null && product.unitPrice > 0 && (
+                              <p className="text-[10px] text-charcoal-muted">Cost: ₹{product.unitPrice.toLocaleString('en-IN')}</p>
+                            )}
+                          </div>
                         )}
                       </td>
 

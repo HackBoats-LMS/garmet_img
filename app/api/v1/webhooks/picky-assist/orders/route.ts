@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { syncOrderToPactERP } from '@/lib/pact-sync';
 import { findSizeByStockCode, deductSizeStock } from '@/lib/size-inventory';
+import { saveRequest } from '@/lib/picky-assist-logger';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/v1/webhooks/picky-assist/orders
@@ -221,9 +222,44 @@ export async function POST(request: Request) {
     });
   }
 
-  // 7. Respond to Picky Assist
+  // 7. Persist temporary DB order log (auto-expires after configured retention days)
   const hasErrors = results.some((r) => r.status === 'error');
   const allFailed = results.every((r) => r.status !== 'success');
+  const responseStatus = allFailed ? 422 : 200;
+  const capturedHeaders: Record<string, string> = {};
+  request.headers.forEach((value, key) => {
+    capturedHeaders[key] = value;
+  });
+
+  try {
+    await saveRequest({
+      id: `v1_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      timestamp: new Date().toISOString(),
+      method: 'POST',
+      url: '/api/v1/webhooks/picky-assist/orders',
+      ip,
+      headers: capturedHeaders,
+      query: {},
+      body: payload,
+      responseStatus,
+      detectedType: 'Picky Assist Order API v1',
+      mappingResult: {
+        success: !allFailed,
+        actionTaken: allFailed ? 'PRODUCTS_NOT_FOUND' : 'INVENTORY_DEDUCTED',
+        summaryMessage: `Order ${orderRef}: ${results.filter(r => r.status === 'success').length}/${results.length} item(s) processed`,
+        orderMeta: {
+          orderId: orderRef,
+          customerPhone,
+          customerName,
+          totalAmount: payload.total_amount,
+          paymentStatus: payload.payment_status,
+        },
+        itemsProcessed: results,
+      },
+    });
+  } catch (logErr) {
+    console.error('[Picky Assist Orders] Failed saving temporary DB log:', logErr);
+  }
 
   console.log(`[Picky Assist Orders] ✅ Order ${orderRef} processed. Results:`, results);
 
@@ -233,6 +269,6 @@ export async function POST(request: Request) {
       order_reference: orderRef,
       results,
     },
-    { status: allFailed ? 422 : 200 }
+    { status: responseStatus }
   );
 }

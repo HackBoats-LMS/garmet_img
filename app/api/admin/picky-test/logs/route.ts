@@ -1,38 +1,60 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getRecordedRequests, clearRecordedRequests, saveRequest, updateRecordedRequest, RecordedRequest } from '../logStore';
+import {
+  getRecordedRequests,
+  getRecordedRequestById,
+  clearRecordedRequests,
+  saveRequest,
+  updateRecordedRequest,
+  cleanupExpiredPickyLogs,
+  getPickyLogRetentionInfo,
+  RecordedRequest,
+} from '../logStore';
 import { processPickyAssistOrder } from '@/lib/picky-assist-orders';
 import prisma from '@/lib/prisma';
 
-// GET: Return all recorded test webhook requests
+// GET: Return all non-expired recorded webhook requests from DB + retention status
 export async function GET() {
-  const requests = getRecordedRequests();
-  return NextResponse.json({ success: true, count: requests.length, requests });
+  const requests = await getRecordedRequests();
+  return NextResponse.json({
+    success: true,
+    count: requests.length,
+    requests,
+    retention: getPickyLogRetentionInfo(),
+  });
 }
 
-// DELETE: Clear all recorded test webhook requests
+// DELETE: Clear all recorded webhook requests
 export async function DELETE() {
-  clearRecordedRequests();
+  await clearRecordedRequests();
   return NextResponse.json({ success: true, message: 'All logs cleared' });
 }
 
-// POST: Actions for testing, replaying, or simulating incoming orders
+// POST: Actions for testing, replaying, cleanup, or simulating incoming orders
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json().catch(() => ({}));
     const action = body.action || 'generate_sample';
 
+    if (action === 'cleanup_expired') {
+      const cleanup = await cleanupExpiredPickyLogs({ force: true, source: 'admin_manual' });
+      return NextResponse.json({
+        success: true,
+        ...cleanup,
+        retention: getPickyLogRetentionInfo(),
+      });
+    }
+
     // 1. Replay an existing recorded request against DB
     if (action === 'replay') {
       const { requestId, dryRun = false } = body;
-      const allRequests = getRecordedRequests();
-      const targetReq = allRequests.find((r) => r.id === requestId);
+      const targetReq = await getRecordedRequestById(requestId);
 
       if (!targetReq) {
         return NextResponse.json({ error: `Request ${requestId} not found` }, { status: 404 });
       }
 
       const result = await processPickyAssistOrder(targetReq.body, { dryRun });
-      updateRecordedRequest(requestId, {
+      await updateRecordedRequest(requestId, {
         mappingResult: result,
       });
 
@@ -149,7 +171,7 @@ export async function POST(req: NextRequest) {
         mappingResult: processResult,
       };
 
-      saveRequest(sampleReq);
+      await saveRequest(sampleReq);
 
       return NextResponse.json({
         success: processResult.success,

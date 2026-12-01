@@ -4,6 +4,7 @@ import fs from 'fs';
 import { auth } from '@/lib/auth';
 import { uploadGeneratedAsset, uploadToStorage, isStorageConfigured } from '@/lib/storage';
 import { checkRateLimit, getClientIp } from '@/lib/rate-limit';
+import { enforceKiePromptBudget } from '@/lib/kie-prompt-budget';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
@@ -224,11 +225,12 @@ Clean catalog product presentation, true colors, crisp fabric weave and motif cl
     console.log('[API /generate-garment-ref] Prompt:', stage1Prompt);
     console.log('[API /generate-garment-ref] Input URLs:', inputUrls);
 
-    // 4. Submit to Kie.ai nano-banana-2-1
+    // 4. Submit to Kie.ai nano-banana-2-1 (guarded by safe char budget)
+    const guardedPrompt = enforceKiePromptBudget(stage1Prompt, 'nano-banana-2-1').prompt;
     const kiePayload = {
       model: 'nano-banana-2-1',
       input: {
-        prompt: stage1Prompt,
+        prompt: guardedPrompt,
         aspect_ratio: aspectRatio || '3:4',
         resolution: '2K',
         nsfw_checker: false,

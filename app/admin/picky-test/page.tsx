@@ -49,6 +49,12 @@ export default function PickyTestPage() {
 
   // Inbound Webhook Logs
   const [logs, setLogs] = useState<any[]>([]);
+  const [retentionInfo, setRetentionInfo] = useState<{
+    retentionDays: number;
+    schedulerActive: boolean;
+    nextScheduledCleanupAt: string | null;
+    lastCleanupAt: string | null;
+  } | null>(null);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -140,6 +146,9 @@ export default function PickyTestPage() {
             setSelectedLogId(data.requests[0].id);
           }
         }
+        if (data.retention) {
+          setRetentionInfo(data.retention);
+        }
       })
       .catch(console.error)
       .finally(() => setLoadingLogs(false));
@@ -175,6 +184,9 @@ export default function PickyTestPage() {
               }
               return prev;
             });
+          }
+          if (data.retention) {
+            setRetentionInfo(data.retention);
           }
         })
         .catch(() => {});
@@ -590,10 +602,24 @@ export default function PickyTestPage() {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             {/* Left Column: Captured Inbound Requests (4 cols) */}
             <div className="lg:col-span-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-xs font-bold text-charcoal uppercase tracking-wider flex items-center gap-1.5">
-                  <Clock className="w-3.5 h-3.5 text-accent" /> Captured Requests ({filteredLogs.length})
-                </h3>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-xs font-bold text-charcoal uppercase tracking-wider flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-accent" /> Captured Requests ({filteredLogs.length})
+                  </h3>
+                  {retentionInfo && (
+                    <span
+                      className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-semibold"
+                      title={
+                        retentionInfo.nextScheduledCleanupAt
+                          ? `Stored in PostgreSQL for ${retentionInfo.retentionDays} days • Next VPS auto-cleanup: ${new Date(retentionInfo.nextScheduledCleanupAt).toLocaleString()}`
+                          : `Stored in PostgreSQL for ${retentionInfo.retentionDays} days • Auto-deletes expired logs`
+                      }
+                    >
+                      DB {retentionInfo.retentionDays}d Auto-Delete{retentionInfo.schedulerActive ? ' • VPS Auto' : ''}
+                    </span>
+                  )}
+                </div>
                 {logs.length > 0 && (
                   <button
                     type="button"
@@ -664,7 +690,7 @@ export default function PickyTestPage() {
                             {log.method}
                           </span>
                           <span className="text-[10px] text-charcoal-muted">
-                            {new Date(log.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                            {new Date(log.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
                           </span>
                         </div>
 

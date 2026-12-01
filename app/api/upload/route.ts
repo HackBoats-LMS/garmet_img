@@ -62,11 +62,26 @@ export async function POST(req: NextRequest) {
         secureUrl = await uploadGeneratedAsset(file, userId, orderId || 'temp_order', poseId || 'pose');
         break;
 
+      case 'brand_logo': {
+        if (userRole !== 'admin') {
+          return NextResponse.json({ error: 'Unauthorized: Admin access required' }, { status: 401 });
+        }
+        const logoResult = await uploadToStorage(file, {
+          folder: customFolder || 'coutureai/brand/logos',
+          preserveQuality: true,
+        });
+        secureUrl = logoResult.url;
+        break;
+      }
+
       default:
         const folder = (userRole === 'admin' && customFolder)
           ? customFolder
           : (userRole === 'admin' ? 'coutureai/admin/uploads' : `coutureai/users/${userId}/general`);
-        const result = await uploadToStorage(file, { folder });
+        const result = await uploadToStorage(file, {
+          folder,
+          preserveQuality: Boolean(customFolder && customFolder.includes('logo')),
+        });
         secureUrl = result.url;
         break;
     }
