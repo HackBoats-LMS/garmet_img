@@ -1,4 +1,4 @@
-import { buildKieTaskPayload } from '@/lib/kie-adapter';
+import { submitKieTaskWithBudget } from '@/lib/kie-adapter';
 import { buildSareePrompt } from '@/app/utils/sareePromptBuilder';
 import { CATEGORY_POSES_MAP, CONSISTENT_MODELS } from '@/app/utils/modelsAndPoses';
 import { NextRequest, NextResponse } from 'next/server';
@@ -7,6 +7,7 @@ import fs from 'fs';
 import prisma from '@/lib/prisma';
 import { auth } from '@/lib/auth';
 import { uploadGeneratedAsset, uploadToStorage, isStorageConfigured, verifyStorageHealth } from '@/lib/storage';
+import { appendGeneratedImageEntry, mergeGeneratedImagesSafely } from '@/lib/generated-images';
 import { checkRateLimit, getClientIp } from '@/lib/rate-limit';
 import { getSetting } from '@/lib/settings';
 import { getMergedHardcodedTemplate } from '@/lib/hardcoded-templates';
@@ -769,103 +770,38 @@ MANDATORY: Follow these user corrections precisely. Ensure referenced swatches (
       }
     }
 
-    const kieRequestBody = buildKieTaskPayload({
-      modelId: actualModelStr,
-      prompt: activePrompt,
-      negativePrompt: activeNegativePrompt,
-      imageUrls: activeInputUrls,
-      aspectRatio: aspectRatio || '3:4',
-      resolution: body.resolution || '2K',
-    });
-
     const endpoint = 'https://api.kie.ai/api/v1/jobs/createTask';
-    console.log(`[Kie.ai] Model: ${finalKieModel} | input_urls: ${inputUrls.length}`);
+    console.log(`[Kie.ai] Model: ${finalKieModel} | input_urls: ${activeInputUrls.length}`);
     console.log(`[Kie.ai] Submitting task to ${endpoint}...`);
 
-    let submitRes: Response | null = null;
-    let submitText = '';
-    const maxRetries = 3;
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      try {
-        submitRes = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${kieApiKeyBearer}`,
-          },
-          body: JSON.stringify(kieRequestBody),
-        });
+    const submitOutcome = await submitKieTaskWithBudget({
+      endpoint,
+      bearerToken: kieApiKeyBearer,
+      taskOptions: {
+        modelId: actualModelStr,
+        prompt: activePrompt,
+        negativePrompt: activeNegativePrompt,
+        imageUrls: activeInputUrls,
+        aspectRatio: aspectRatio || '3:4',
+        resolution: body.resolution || '2K',
+      },
+    });
 
-        submitText = await submitRes.text();
-        console.log(`[Kie.ai] Submit attempt ${attempt} status: ${submitRes.status}`);
-
-        if (submitRes.ok) break;
-
-        const isBusy = submitRes.status === 429 || submitRes.status === 503 || submitRes.status === 502 || submitText.toLowerCase().includes('busy');
-        if (isBusy && attempt < maxRetries) {
-          console.warn(`[Kie.ai] Server busy on attempt ${attempt}. Retrying in ${attempt * 2000}ms...`);
-          await new Promise(r => setTimeout(r, attempt * 2000));
-          continue;
-        }
-        break;
-      } catch (netErr: any) {
-        console.warn(`[Kie.ai] Network error on attempt ${attempt}:`, netErr?.message);
-        if (attempt < maxRetries) {
-          await new Promise(r => setTimeout(r, attempt * 2000));
-          continue;
-        }
-        throw netErr;
-      }
-    }
-
-    if (!submitRes || !submitRes.ok) {
-      return NextResponse.json(
-        { error: `Kie.ai Submit Error (${submitRes?.status || 500}): ${submitText}` },
-        { status: submitRes?.status || 500 }
-      );
-    }
-
-    let submitData: any = {};
-    try {
-      submitData = JSON.parse(submitText);
-    } catch {
-      return NextResponse.json(
-        { error: `Kie.ai returned non-JSON response: ${submitText}` },
-        { status: 500 }
-      );
-    }
-
-    // Inspect Kie.ai inner API response code (e.g. 401 key expired, 402 insufficient balance)
-    if (submitData.code && submitData.code !== 200) {
-      const rawMsg = submitData.msg || submitData.error || submitText;
-      console.error(`[Kie.ai Error] Code ${submitData.code}: ${rawMsg}`);
-      let userFriendlyMsg = `Kie.ai Error (${submitData.code}): ${rawMsg}`;
-      if (submitData.code === 401) {
-        userFriendlyMsg = `Kie.ai API key is expired or invalid. Please configure an active KIE_API_KEY from https://kie.ai/api-key. (Details: ${rawMsg})`;
-      } else if (submitData.code === 402) {
-        userFriendlyMsg = `Kie.ai account balance is insufficient (Credits depleted). Please top up credits at https://kie.ai/credits to continue generating. (Details: ${rawMsg})`;
-      }
+    if (!submitOutcome.ok) {
       return NextResponse.json(
         {
-          error: userFriendlyMsg,
-          code: submitData.code,
-          needsKey: submitData.code === 401,
-          needsCredits: submitData.code === 402,
-          raw: submitData,
+          error: submitOutcome.error,
+          ...(submitOutcome.code !== undefined ? { code: submitOutcome.code } : {}),
+          ...(submitOutcome.needsKey !== undefined ? { needsKey: submitOutcome.needsKey } : {}),
+          ...(submitOutcome.needsCredits !== undefined ? { needsCredits: submitOutcome.needsCredits } : {}),
+          ...(submitOutcome.raw !== undefined ? { raw: submitOutcome.raw } : {}),
         },
-        { status: 400 }
+        { status: submitOutcome.httpStatus }
       );
     }
 
-    const taskId = submitData?.data?.taskId || submitData?.data?.id || submitData?.data?.task_id || submitData?.task_id || submitData?.id || submitData?.taskId;
-    if (!taskId) {
-      return NextResponse.json(
-        { error: `No task ID found in Kie.ai response: ${submitText}` },
-        { status: 500 }
-      );
-    }
-
-    console.log(`[Kie.ai] Task ID: ${taskId}.`);
+    const { taskId, submitData, finalPromptLength, budget } = submitOutcome;
+    console.log(`[Kie.ai] Task ID: ${taskId}. Final Prompt Length: ${finalPromptLength} chars${budget.compacted ? ` (compacted from ${budget.originalLength})` : ''}.`);
 
     // If client requested async processing (e.g. concurrent batch generation), return taskId immediately!
     // This allows browser to launch all poses at once without holding 6+ open long-polling HTTP connections.
@@ -1180,95 +1116,30 @@ async function saveGeneratedOrder(params: {
         where: { id: activeOrderId },
       });
 
-      const existingGenImages = (existingOrder?.generatedImages as any) || {};
       const currentPoseKey = poseId || `pose_${Date.now()}`;
-      const updatedGenImages = {
-        ...existingGenImages,
-        [currentPoseKey]: {
-          imageUrl: permanentUrl,
+      const { generatedImages: updatedGenImages, storageKey } = appendGeneratedImageEntry(
+        existingOrder?.generatedImages,
+        currentPoseKey,
+        permanentUrl,
+        {
           prompt,
           finalPrompt: finalPrompt || prompt,
           orderedImageList: orderedImageList || [],
           generatorVersion: generatorVersion || 'v1',
-          generatedAt: new Date().toISOString(),
-        },
-      };
+        }
+      );
 
       if (existingOrder) {
         await prisma.customerOrder.update({
           where: { id: activeOrderId },
           data: {
-            generatedImages: updatedGenImages,
+            generatedImages: updatedGenImages as any,
             uploadedImages: uploadedImages || existingOrder.uploadedImages,
             productName: productName || existingOrder.productName,
             status: 'completed',
           },
         });
-        console.log(`[DB AutoSave] Updated CustomerOrder ${activeOrderId} with pose ${currentPoseKey}`);
-        
-        // Auto-link to Product inventory: strictly match by productId if provided, or stockCode if not
-        const targetProduct = productId
-          ? await prisma.product.findUnique({ where: { id: productId } })
-          : (stockCode ? await prisma.product.findFirst({ where: { OR: [{ stockCode }, { code1: stockCode }] } }) : null);
-
-        if (targetProduct) {
-          const existingProductGen = (targetProduct.generatedImages as Record<string, any>) || {};
-          const currentCount = Object.keys(existingProductGen).length;
-
-          // Assign sequential order indices to newly generated images to guarantee order
-          const orderedNewImages: Record<string, any> = {};
-          let newIdx = 0;
-          for (const [k, v] of Object.entries(updatedGenImages)) {
-            if (!existingProductGen[k]) {
-              orderedNewImages[k] = { ...(v as any), order: currentCount + newIdx };
-              newIdx++;
-            } else {
-              orderedNewImages[k] = { ...(existingProductGen[k] as any), ...(v as any) };
-            }
-          }
-
-          const mergedGen: Record<string, any> = {};
-          const seenGenUrls = new Set<string>();
-          for (const [k, v] of Object.entries(orderedNewImages)) {
-            const u = (v as any)?.imageUrl ? String((v as any).imageUrl).trim() : null;
-            if (u) seenGenUrls.add(u);
-            mergedGen[k] = v;
-          }
-          for (const [k, v] of Object.entries(existingProductGen)) {
-            if (!mergedGen[k]) {
-              const u = (v as any)?.imageUrl ? String((v as any).imageUrl).trim() : null;
-              if (u && !seenGenUrls.has(u)) {
-                seenGenUrls.add(u);
-                mergedGen[k] = v;
-              } else if (!u) {
-                mergedGen[k] = v;
-              }
-            }
-          }
-
-          const sortedList = Object.entries(mergedGen)
-            .sort(([, a]: any, [, b]: any) => (a.order ?? 0) - (b.order ?? 0))
-            .map(([, img]: any) => img);
-          const firstImage = sortedList[0];
-
-          // Auto-cover logic: keep current cover ONLY if it is a valid non-tempfile URL already in catalogue
-          const currentCover = targetProduct.coverImageUrl;
-          const hasValidCoverInCatalogue = currentCover &&
-            !currentCover.includes('tempfile') &&
-            Object.values(mergedGen).some((img: any) => img?.imageUrl === currentCover);
-
-          const finalCover = hasValidCoverInCatalogue ? currentCover : (firstImage?.imageUrl || currentCover);
-
-          await prisma.product.update({
-            where: { id: targetProduct.id },
-            data: {
-              generatedImages: mergedGen as any,
-              linkedOrderId: activeOrderId,
-              coverImageUrl: finalCover,
-            },
-          });
-          console.log(`[DB AutoSave] Synced CustomerOrder ${activeOrderId} to Product ${targetProduct.id}`);
-        }
+        console.log(`[DB AutoSave] Updated CustomerOrder ${activeOrderId} with pose ${storageKey}`);
       } else {
         await prisma.customerOrder.create({
           data: {
@@ -1281,73 +1152,42 @@ async function saveGeneratedOrder(params: {
             uploadedImages: uploadedImages || null,
             selectedModelId: selectedModelId || null,
             selectedOptions: selectedOptions || null,
-            generatedImages: updatedGenImages,
+            generatedImages: updatedGenImages as any,
             status: 'completed',
           },
         });
-        console.log(`[DB AutoSave] Created CustomerOrder ${activeOrderId} with pose ${currentPoseKey}`);
-        
-        // Auto-link to Product inventory: strictly match by productId if provided, or stockCode if not
-        const targetProduct = productId
-          ? await prisma.product.findUnique({ where: { id: productId } })
-          : (stockCode ? await prisma.product.findFirst({ where: { OR: [{ stockCode }, { code1: stockCode }] } }) : null);
+        console.log(`[DB AutoSave] Created CustomerOrder ${activeOrderId} with pose ${storageKey}`);
+      }
 
-        if (targetProduct) {
-          const existingProductGen = (targetProduct.generatedImages as Record<string, any>) || {};
-          const currentCount = Object.keys(existingProductGen).length;
+      // Auto-link to Product inventory: strictly match by productId if provided, or stockCode if not
+      const targetProduct = productId
+        ? await prisma.product.findUnique({ where: { id: productId } })
+        : (stockCode ? await prisma.product.findFirst({ where: { OR: [{ stockCode }, { code1: stockCode }] } }) : null);
 
-          const orderedNewImages: Record<string, any> = {};
-          let newIdx = 0;
-          for (const [k, v] of Object.entries(updatedGenImages)) {
-            if (!existingProductGen[k]) {
-              orderedNewImages[k] = { ...(v as any), order: currentCount + newIdx };
-              newIdx++;
-            } else {
-              orderedNewImages[k] = { ...(existingProductGen[k] as any), ...(v as any) };
-            }
-          }
+      if (targetProduct) {
+        const mergedGen = mergeGeneratedImagesSafely(targetProduct.generatedImages, updatedGenImages);
+        const sortedList = Object.entries(mergedGen)
+          .sort(([, a]: any, [, b]: any) => (a.order ?? 0) - (b.order ?? 0))
+          .map(([, img]: any) => img);
+        const firstImage = sortedList[0];
 
-          const mergedGen: Record<string, any> = {};
-          const seenGenUrls = new Set<string>();
-          for (const [k, v] of Object.entries(orderedNewImages)) {
-            const u = (v as any)?.imageUrl ? String((v as any).imageUrl).trim() : null;
-            if (u) seenGenUrls.add(u);
-            mergedGen[k] = v;
-          }
-          for (const [k, v] of Object.entries(existingProductGen)) {
-            if (!mergedGen[k]) {
-              const u = (v as any)?.imageUrl ? String((v as any).imageUrl).trim() : null;
-              if (u && !seenGenUrls.has(u)) {
-                seenGenUrls.add(u);
-                mergedGen[k] = v;
-              } else if (!u) {
-                mergedGen[k] = v;
-              }
-            }
-          }
+        const currentCover = targetProduct.coverImageUrl;
+        const hasValidCoverInCatalogue = currentCover &&
+          !currentCover.includes('tempfile') &&
+          !currentCover.includes('aiquickdraw') &&
+          Object.values(mergedGen).some((img: any) => img?.imageUrl === currentCover);
 
-          const sortedList = Object.entries(mergedGen)
-            .sort(([, a]: any, [, b]: any) => (a.order ?? 0) - (b.order ?? 0))
-            .map(([, img]: any) => img);
-          const firstImage = sortedList[0];
+        const finalCover = hasValidCoverInCatalogue ? currentCover : (firstImage?.imageUrl || currentCover);
 
-          const currentCover = targetProduct.coverImageUrl;
-          const hasValidCoverInCatalogue = currentCover &&
-            !currentCover.includes('tempfile') &&
-            Object.values(mergedGen).some((img: any) => img?.imageUrl === currentCover);
-
-          const finalCover = hasValidCoverInCatalogue ? currentCover : (firstImage?.imageUrl || currentCover);
-
-          await prisma.product.update({
-            where: { id: targetProduct.id },
-            data: {
-              generatedImages: mergedGen as any,
-              linkedOrderId: activeOrderId,
-              coverImageUrl: finalCover,
-            },
-          });
-          console.log(`[DB AutoSave] Synced CustomerOrder ${activeOrderId} to Product ${targetProduct.id}`);
-        }
+        await prisma.product.update({
+          where: { id: targetProduct.id },
+          data: {
+            generatedImages: mergedGen as any,
+            linkedOrderId: activeOrderId,
+            coverImageUrl: finalCover,
+          },
+        });
+        console.log(`[DB AutoSave] Synced CustomerOrder ${activeOrderId} to Product ${targetProduct.id}`);
       }
     } catch (dbErr) {
       console.error('[DB AutoSave Error]:', dbErr);

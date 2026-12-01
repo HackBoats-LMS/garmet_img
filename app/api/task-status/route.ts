@@ -1,12 +1,40 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { uploadGeneratedAsset, isStorageConfigured } from '@/lib/storage';
+import { appendGeneratedImageEntry } from '@/lib/generated-images';
 import { auth } from '@/lib/auth';
 import { safeTimingCompare } from '@/lib/security';
 import { getSetting } from '@/lib/settings';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
+
+async function syncCompletedImageToOrder(
+  orderId: string,
+  poseId: string,
+  permanentUrl: string
+) {
+  if (!orderId || orderId === 'order') return;
+  try {
+    const existing = await prisma.customerOrder.findUnique({ where: { id: orderId } });
+    if (existing) {
+      const { generatedImages: updatedGen } = appendGeneratedImageEntry(
+        existing.generatedImages,
+        poseId,
+        permanentUrl
+      );
+      await prisma.customerOrder.update({
+        where: { id: orderId },
+        data: {
+          generatedImages: updatedGen as any,
+          status: 'completed',
+        },
+      });
+    }
+  } catch (dbErr) {
+    console.error('[task-status DB save error]:', dbErr);
+  }
+}
 
 async function syncCompletedImageToProduct(
   productId: string | null,
@@ -32,21 +60,23 @@ async function syncCompletedImageToProduct(
     }
 
     if (targetProduct) {
-      const currentGen = (targetProduct.generatedImages as Record<string, any>) || {};
-      const cleanedGen: Record<string, any> = {};
-      for (const [k, v] of Object.entries(currentGen)) {
-        const u = typeof v === 'string' ? v : (v as any)?.imageUrl;
-        if (u !== permanentUrl) {
-          cleanedGen[k] = v;
-        }
-      }
-      cleanedGen[poseId] = { imageUrl: permanentUrl, generatedAt: new Date().toISOString() };
+      const { generatedImages: updatedGen } = appendGeneratedImageEntry(
+        targetProduct.generatedImages,
+        poseId,
+        permanentUrl
+      );
+      const currentCover = targetProduct.coverImageUrl;
+      const shouldSetCover =
+        !currentCover ||
+        currentCover.includes('tempfile') ||
+        currentCover.includes('aiquickdraw');
+
       await prisma.product.update({
         where: { id: targetProduct.id },
         data: {
-          generatedImages: cleanedGen,
+          generatedImages: updatedGen as any,
           linkedOrderId: orderId !== 'order' ? orderId : targetProduct.linkedOrderId,
-          coverImageUrl: (!targetProduct.coverImageUrl || targetProduct.coverImageUrl === currentGen[poseId]?.imageUrl) ? permanentUrl : targetProduct.coverImageUrl,
+          coverImageUrl: shouldSetCover ? permanentUrl : currentCover,
         },
       });
       console.log(`[task-status] ✅ Synced completed pose ${poseId} to Product ${targetProduct.stockCode}`);
@@ -268,26 +298,7 @@ export async function GET(req: NextRequest) {
             }
             const permanentUrl = persisted.url;
 
-            if (orderId && orderId !== 'order') {
-              try {
-                const existing = await prisma.customerOrder.findUnique({ where: { id: orderId } });
-                if (existing) {
-                  const currentGen = (existing.generatedImages as any) || {};
-                  await prisma.customerOrder.update({
-                    where: { id: orderId },
-                    data: {
-                      generatedImages: {
-                        ...currentGen,
-                        [poseId]: { imageUrl: permanentUrl, generatedAt: new Date().toISOString() },
-                      },
-                      status: 'completed',
-                    },
-                  });
-                }
-              } catch (dbErr) {
-                console.error('[task-status DB save error]:', dbErr);
-              }
-            }
+            await syncCompletedImageToOrder(orderId, poseId, permanentUrl);
 
             await syncCompletedImageToProduct(productId, orderId, poseId, permanentUrl);
 
@@ -388,26 +399,7 @@ export async function GET(req: NextRequest) {
                   }
                   const permanentUrl = persisted.url;
 
-                  if (orderId && orderId !== 'order') {
-                    try {
-                      const existing = await prisma.customerOrder.findUnique({ where: { id: orderId } });
-                      if (existing) {
-                        const currentGen = (existing.generatedImages as any) || {};
-                        await prisma.customerOrder.update({
-                          where: { id: orderId },
-                          data: {
-                            generatedImages: {
-                              ...currentGen,
-                              [poseId]: { imageUrl: permanentUrl, generatedAt: new Date().toISOString() },
-                            },
-                            status: 'completed',
-                          },
-                        });
-                      }
-                    } catch (dbErr) {
-                      console.error('[task-status DB save error]:', dbErr);
-                    }
-                  }
+                  await syncCompletedImageToOrder(orderId, poseId, permanentUrl);
 
                   await syncCompletedImageToProduct(productId, orderId, poseId, permanentUrl);
 
@@ -488,26 +480,7 @@ export async function GET(req: NextRequest) {
       }
       const permanentUrl = persisted.url;
 
-      if (orderId && orderId !== 'order') {
-        try {
-          const existing = await prisma.customerOrder.findUnique({ where: { id: orderId } });
-          if (existing) {
-            const currentGen = (existing.generatedImages as any) || {};
-            await prisma.customerOrder.update({
-              where: { id: orderId },
-              data: {
-                generatedImages: {
-                  ...currentGen,
-                  [poseId]: { imageUrl: permanentUrl, generatedAt: new Date().toISOString() },
-                },
-                status: 'completed',
-              },
-            });
-          }
-        } catch (dbErr) {
-          console.error('[task-status DB save error]:', dbErr);
-        }
-      }
+      await syncCompletedImageToOrder(orderId, poseId, permanentUrl);
 
       await syncCompletedImageToProduct(productId, orderId, poseId, permanentUrl);
 

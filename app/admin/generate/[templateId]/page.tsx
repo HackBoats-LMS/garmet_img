@@ -6,7 +6,7 @@ import { useRouter, useSearchParams, useParams } from 'next/navigation';
 import { useSession } from 'next-auth/react';
 import {
   ArrowLeft, ArrowRight, Upload, X, Sparkles, Download, Check, Camera, Layers,
-  Image as ImageIcon, RotateCw, RotateCcw, Maximize2, Eye, Info, ArrowLeftRight, ZoomIn, ZoomOut, CheckCircle2, AlertCircle, ArrowDown, Loader2, Crop, RefreshCw
+  Image as ImageIcon, RotateCw, RotateCcw, Maximize2, Eye, Info, ArrowLeftRight, ZoomIn, ZoomOut, CheckCircle2, AlertCircle, ArrowDown, Loader2, Crop, RefreshCw, Trash2, ChevronLeft, ChevronRight
 } from 'lucide-react';
 import { Button } from '@/app/components/ui/Button';
 import { Input, Textarea } from '@/app/components/ui/Input';
@@ -18,6 +18,7 @@ import { useGooglePhotosPicker } from '@/app/hooks/useGooglePhotosPicker';
 import dynamic from 'next/dynamic';
 import type { CollageInputImage } from '@/app/components/CollageCreator';
 import { compressImageOnClient } from '@/lib/client-compress';
+import { appendGeneratedImageEntry, cleanImageUrl, getGeneratedImageUrl, GeneratedImageEntry } from '@/lib/generated-images';
 
 const PointCropperModal = dynamic(
   () => import('@/app/components/PointCropperModal').then((mod) => mod.PointCropperModal),
@@ -74,6 +75,11 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
   const [loading, setLoading] = useState(true);
   const [currentStep, setCurrentStep] = useState(0);
   const [orderId, setOrderId] = useState<string | null>(null);
+  const orderIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    orderIdRef.current = orderId;
+  }, [orderId]);
+  const saveOrderQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   // Step 1: Details & Images
   const [productName, setProductName] = useState('');
@@ -81,7 +87,12 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
   const [description, setDescription] = useState('');
   const [uploadedImages, setUploadedImages] = useState<Record<string, string>>({});
   const [zoomModal, setZoomModal] = useState<{ slotId: string; title: string; url: string; zoom: number } | null>(null);
-  const [regenerateModal, setRegenerateModal] = useState<{ poseId: string; poseName: string; currentImageUrl?: string } | null>(null);
+  const [regenerateModal, setRegenerateModal] = useState<{
+    poseId: string;
+    poseName: string;
+    currentImageUrl?: string;
+    versions?: { key: string; url: string; versionLabel: string }[];
+  } | null>(null);
   const [regenerateSuggestion, setRegenerateSuggestion] = useState<string>('');
   const [pointCropperModal, setPointCropperModal] = useState<{ slotId: string; title: string; url: string } | null>(null);
   const [poseModal, setPoseModal] = useState<{ name: string; url: string; description: string; purpose?: string; fabricFocus?: string; promptSnippet?: string } | null>(null);
@@ -339,13 +350,51 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
   const [selectedOptions, setSelectedOptions] = useState<Record<string, string>>({});
 
   // Step 4: Generate
-  const [generatedImages, setGeneratedImages] = useState<Record<string, { imageUrl: string; prompt: string }>>({});
+  const [generatedImages, setGeneratedImages] = useState<Record<string, GeneratedImageEntry>>({});
   const [generatingPose, setGeneratingPose] = useState<string | null>(null);
   const [generatingPoseIds, setGeneratingPoseIds] = useState<Set<string>>(new Set());
   const generatedImagesRef = useRef(generatedImages);
   useEffect(() => {
     generatedImagesRef.current = generatedImages;
   }, [generatedImages]);
+  const [galleryLightbox, setGalleryLightbox] = useState<{
+    items: { key: string; url: string; label: string; versionLabel?: string; poseId?: string | null }[];
+    activeIndex: number;
+    zoom: number;
+  } | null>(null);
+  const [poseSlideIndex, setPoseSlideIndex] = useState<Record<string, number>>({});
+
+  const openGalleryLightbox = (
+    items: { key: string; url: string; label: string; versionLabel?: string; poseId?: string | null }[],
+    activeIndex: number = 0
+  ) => {
+    if (!items || items.length === 0) return;
+    const safeIdx = Math.min(Math.max(0, activeIndex), items.length - 1);
+    setGalleryLightbox({ items, activeIndex: safeIdx, zoom: 1 });
+  };
+
+  useEffect(() => {
+    if (!galleryLightbox) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setGalleryLightbox(null);
+      } else if (e.key === 'ArrowLeft') {
+        setGalleryLightbox(prev =>
+          prev && prev.items.length > 1
+            ? { ...prev, activeIndex: (prev.activeIndex - 1 + prev.items.length) % prev.items.length, zoom: 1 }
+            : prev
+        );
+      } else if (e.key === 'ArrowRight') {
+        setGalleryLightbox(prev =>
+          prev && prev.items.length > 1
+            ? { ...prev, activeIndex: (prev.activeIndex + 1) % prev.items.length, zoom: 1 }
+            : prev
+        );
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [galleryLightbox]);
   const [isGeneratingAll, setIsGeneratingAll] = useState(false);
   const [isGeneratingSelected, setIsGeneratingSelected] = useState(false);
   const [selectedPoses, setSelectedPoses] = useState<Set<string>>(new Set());
@@ -381,7 +430,9 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
 
   useEffect(() => {
     // Reset photoshoot session order and state when productId changes
+    orderIdRef.current = null;
     setOrderId(null);
+    generatedImagesRef.current = {};
     setGeneratedImages({});
     setUploadedImages({});
     if (!productId) {
@@ -404,21 +455,28 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
         setStockCode(d.product.code1 || d.product.stockCode || '');
         setDescription(d.product.productDescription || d.product.description || '');
         if (d.product.linkedOrderId) {
+          orderIdRef.current = d.product.linkedOrderId;
           setOrderId(d.product.linkedOrderId);
         }
         if (d.product.generatedImages && typeof d.product.generatedImages === 'object') {
           const rawGen = d.product.generatedImages as Record<string, any>;
           const seen = new Set<string>();
-          const dedupedGen: Record<string, { imageUrl: string; prompt: string }> = {};
-          for (const [k, v] of Object.entries(rawGen)) {
-            const u = v?.imageUrl ? String(v.imageUrl).trim() : null;
+          const dedupedGen: Record<string, GeneratedImageEntry> = {};
+          const sortedRaw = Object.entries(rawGen).sort(
+            ([, a]: any, [, b]: any) => (a?.order ?? 0) - (b?.order ?? 0)
+          );
+          let fallbackIdx = 0;
+          for (const [k, v] of sortedRaw) {
+            const u = getGeneratedImageUrl(v);
             if (u && !seen.has(u)) {
               seen.add(u);
-              dedupedGen[k] = v;
-            } else if (!u && !dedupedGen[k]) {
-              dedupedGen[k] = v;
+              dedupedGen[k] = typeof v === 'string'
+                ? { imageUrl: u, order: fallbackIdx }
+                : { ...v, imageUrl: u, order: typeof v.order === 'number' ? v.order : fallbackIdx };
+              fallbackIdx++;
             }
           }
+          generatedImagesRef.current = dedupedGen;
           setGeneratedImages(dedupedGen);
         }
         if (d.product.referenceImages && Array.isArray(d.product.referenceImages)) {
@@ -443,20 +501,80 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [productId]);
 
+  // All valid generated & previous images sorted in chronological/display order
+  const allGeneratedList = React.useMemo(() => {
+    const rawItems = Object.entries(generatedImages)
+      .map(([k, v], idx) => {
+        const cleanUrl = getGeneratedImageUrl(v);
+        if (!cleanUrl) return null;
+        const matchedPose = template?.poses.find(p => k === p.id || k.startsWith(`${p.id}_`));
+        const groupKey = matchedPose ? matchedPose.id : k;
+        const poseName =
+          matchedPose?.name ||
+          (typeof v === 'object' && v?.poseName ? String(v.poseName) : '') ||
+          (k.startsWith('uploaded_') ? 'Uploaded Photo' : 'Previous Generated Photo');
+        return {
+          id: k,
+          url: cleanUrl,
+          groupKey,
+          matchedPoseId: matchedPose?.id || null,
+          poseName,
+          order: typeof v === 'object' && typeof v?.order === 'number' ? v.order : idx,
+          generatedAt: typeof v === 'object' ? v?.generatedAt : undefined,
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+      .sort((a, b) => a.order - b.order);
+
+    const groupCounts: Record<string, number> = {};
+    for (const item of rawItems) {
+      groupCounts[item.groupKey] = (groupCounts[item.groupKey] || 0) + 1;
+    }
+
+    const groupSeen: Record<string, number> = {};
+    return rawItems.map((item) => {
+      const idxInGroup = (groupSeen[item.groupKey] || 0) + 1;
+      groupSeen[item.groupKey] = idxInGroup;
+      const totalInGroup = groupCounts[item.groupKey] || 1;
+      return {
+        ...item,
+        versionNumber: idxInGroup,
+        totalInGroup,
+        isLatestForPose: idxInGroup === totalInGroup,
+      };
+    });
+  }, [generatedImages, template?.poses]);
+
+  const allLightboxItems = React.useMemo(
+    () =>
+      allGeneratedList.map((item) => ({
+        key: item.id,
+        url: item.url,
+        label: item.poseName,
+        versionLabel: item.totalInGroup > 1 ? `v${item.versionNumber} of ${item.totalInGroup}` : undefined,
+        poseId: item.matchedPoseId,
+      })),
+    [allGeneratedList]
+  );
+
+  const togglePoseSelection = React.useCallback((poseId: string) => {
+    setSelectedPoses((prev) => {
+      const next = new Set(prev);
+      if (next.has(poseId)) next.delete(poseId);
+      else next.add(poseId);
+      return next;
+    });
+  }, []);
+
   // Collage Creator Modal State
   const [showCollageModal, setShowCollageModal] = useState(false);
   const collageImagesList: CollageInputImage[] = React.useMemo(() => {
-    return Object.entries(generatedImages)
-      .filter(([, v]) => Boolean(v?.imageUrl))
-      .map(([k, v]) => {
-        const pose = template?.poses.find(p => p.id === k || k.startsWith(`${p.id}_`));
-        return {
-          id: k,
-          url: v.imageUrl,
-          poseName: pose?.name || k,
-        };
-      });
-  }, [generatedImages, template?.poses]);
+    return allGeneratedList.map((item) => ({
+      id: item.id,
+      url: item.url,
+      poseName: item.totalInGroup > 1 ? `${item.poseName} (v${item.versionNumber})` : item.poseName,
+    }));
+  }, [allGeneratedList]);
 
   // Step: Image Format
   const [selectedAspectRatio, setSelectedAspectRatio] = useState<string>('3:4');
@@ -1345,13 +1463,13 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
         // Poll up to 150 times (every 2.5s) = ~6 additional minutes of waiting
         for (let i = 0; i < 150; i++) {
           const uId = (session?.user as any)?.id || 'customer';
-          const oId = orderId || 'order';
+          const oId = orderIdRef.current || 'order';
           const pIdParam = productId ? `&productId=${productId}` : '';
           const check = await fetch(`/api/task-status?taskId=${data.taskId}&userId=${uId}&orderId=${oId}&poseId=${pose.id}${providerParam}${pIdParam}`);
           if (check.ok) {
             const cd = await check.json();
             if (cd.status === 'completed' && cd.imageUrl) {
-              finalUrl = (cd.imageUrl as string).trim().replace(/[\\'";,\s]+$/, '').replace(/%5C$/i, '');
+              finalUrl = cleanImageUrl(cd.imageUrl);
               break;
             }
             if (cd.status === 'failed') { const errMsg = cd.error || 'Generation failed'; setGenError(errMsg); setPoseErrors(prev => ({ ...prev, [poseId]: errMsg })); break; }
@@ -1361,21 +1479,25 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
       }
 
       if (finalUrl) {
-        finalUrl = finalUrl.trim().replace(/[\\'";,\s]+$/, '').replace(/%5C$/i, '');
-        
-        // Save under the canonical poseId and clean up any stale/duplicate keys for this pose or imageUrl
-        const cleanedImages: Record<string, { imageUrl: string; prompt: string }> = {};
-        for (const [k, v] of Object.entries(generatedImages)) {
-          if (k !== poseId && !k.startsWith(`${poseId}_`) && v?.imageUrl !== finalUrl) {
-            cleanedImages[k] = v;
-          }
-        }
-        setGeneratedImages(prev => {
-          const next = { ...cleanedImages, [poseId]: { imageUrl: finalUrl, prompt } };
-          handleSaveOrder(next).catch(console.error);
+        finalUrl = cleanImageUrl(finalUrl);
+
+        // Append as a new image entry so previous / regenerated images are preserved
+        const { generatedImages: nextImages } = appendGeneratedImageEntry(
+          generatedImagesRef.current,
+          poseId,
+          finalUrl,
+          { prompt, poseName: pose.name }
+        );
+        generatedImagesRef.current = nextImages;
+        setGeneratedImages(nextImages);
+        setPoseSlideIndex(prev => {
+          if (!(poseId in prev)) return prev;
+          const next = { ...prev };
+          delete next[poseId];
           return next;
         });
-        
+        handleSaveOrder(nextImages).catch(console.error);
+
         setGenStatus(`${pose.name} generated!`);
         setTimeout(() => setGenStatus(null), 3000);
       } else if (!genError) {
@@ -1490,53 +1612,91 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
     }
   };
 
-  // Save order
-  const handleSaveOrder = async (overrideImages?: Record<string, { imageUrl: string; prompt: string }>) => {
+  // Save order (serialized to prevent duplicate order creation during concurrent pose batches)
+  const handleSaveOrder = async (
+    overrideImages?: Record<string, GeneratedImageEntry>,
+    replaceGeneratedImages: boolean = false
+  ) => {
     if (!session?.user || !template) return;
     const userId = (session.user as any).id;
 
-    const res = await fetch('/api/customer/orders', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        id: orderId,
-        productId: productId || undefined,
-        userId,
-        templateId: template.id,
-        productName,
-        stockCode,
-        description,
-        uploadedImages,
-        icp,
-        occasion,
-        fabricType,
-        sareeDesignType,
-        borderStyle: borderStyle || undefined,
-        tasselStyle: tasselStyle || undefined,
-        blouseStyle: blouseStyle || undefined,
-        selectedModelId,
-        selectedBackground,
-        selectedOptions,
-        aspectRatio: selectedAspectRatio,
-        generatedImages: overrideImages || generatedImages,
-        status: 'completed',
-      }),
-    });
+    const runSave = async () => {
+      const res = await fetch('/api/customer/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: orderIdRef.current,
+          productId: productId || undefined,
+          userId,
+          templateId: template.id,
+          productName,
+          stockCode,
+          description,
+          uploadedImages,
+          icp,
+          occasion,
+          fabricType,
+          sareeDesignType,
+          borderStyle: borderStyle || undefined,
+          tasselStyle: tasselStyle || undefined,
+          blouseStyle: blouseStyle || undefined,
+          selectedModelId,
+          selectedBackground,
+          selectedOptions,
+          aspectRatio: selectedAspectRatio,
+          generatedImages: overrideImages || generatedImagesRef.current,
+          replaceGeneratedImages,
+          status: 'completed',
+        }),
+      });
 
-    const data = await res.json();
-    if (data.order?.id) setOrderId(data.order.id);
+      const data = await res.json();
+      if (data.order?.id) {
+        orderIdRef.current = data.order.id;
+        setOrderId(data.order.id);
+      }
 
-    if (productId && promptSuggestions) {
+      if (productId && promptSuggestions) {
+        fetch(`/api/admin/products/${productId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            customFields: {
+              ...(product?.customFields || {}),
+              promptSuggestions,
+            },
+          }),
+        }).catch(err => console.warn('Sync customFields failed:', err));
+      }
+    };
+
+    const nextQueued = saveOrderQueueRef.current.then(runSave, runSave);
+    saveOrderQueueRef.current = nextQueued;
+    return nextQueued;
+  };
+
+  const handleDeleteGeneratedImage = async (entryKey: string) => {
+    const remainingEntries = Object.entries(generatedImagesRef.current)
+      .filter(([k]) => k !== entryKey)
+      .sort(([, a], [, b]) => (a?.order ?? 0) - (b?.order ?? 0))
+      .map(([k, v], idx) => [k, { ...v, order: idx }]);
+    const reindexed = Object.fromEntries(remainingEntries) as Record<string, GeneratedImageEntry>;
+
+    generatedImagesRef.current = reindexed;
+    setGeneratedImages(reindexed);
+
+    if (productId) {
       fetch(`/api/admin/products/${productId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          customFields: {
-            ...(product?.customFields || {}),
-            promptSuggestions,
-          },
+          generatedImages: Object.keys(reindexed).length > 0 ? reindexed : null,
         }),
-      }).catch(err => console.warn('Sync customFields failed:', err));
+      }).catch(err => console.warn('Failed to delete generated image from product:', err));
+    }
+
+    if (orderIdRef.current) {
+      handleSaveOrder(reindexed, true).catch(console.warn);
     }
   };
 
@@ -1557,23 +1717,15 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
 
   // Export all generated images to both Cloudflare R2 and Google Photos in an album titled as Code1
   const handleExportToGooglePhotos = async () => {
-    const seenUrls = new Set<string>();
-    const validImages = Object.entries(generatedImages)
-      .filter(([, data]) => {
-        if (!data?.imageUrl) return false;
-        const u = data.imageUrl.trim();
-        if (seenUrls.has(u)) return false;
-        seenUrls.add(u);
-        return true;
-      })
-      .map(([poseId, data], idx) => {
-        const pose = template?.poses.find(p => p.id === poseId || poseId.startsWith(`${p.id}_`));
-        return {
-          imageUrl: data.imageUrl,
-          filename: `${stockCode || productName || 'product'}_${pose?.name?.toLowerCase().replace(/\s+/g, '_') || `pose_${idx + 1}`}.jpg`,
-          description: `${productName} (${stockCode}) - ${pose?.name || 'Model Pose'}`,
-        };
-      });
+    const validImages = allGeneratedList.map((item, idx) => {
+      const safePose = item.poseName.toLowerCase().replace(/[^a-z0-9]+/g, '_') || `pose_${idx + 1}`;
+      const vSuffix = item.totalInGroup > 1 ? `_v${item.versionNumber}` : '';
+      return {
+        imageUrl: item.url,
+        filename: `${stockCode || productName || 'product'}_${safePose}${vSuffix}.jpg`,
+        description: `${productName} (${stockCode}) - ${item.poseName}${item.totalInGroup > 1 ? ` (v${item.versionNumber})` : ''}`,
+      };
+    });
 
     if (validImages.length === 0) {
       alert('No generated images available to export.');
@@ -3007,6 +3159,11 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
                 </span>
                 <span>{promptSuggestions.length} characters</span>
               </div>
+              {swatchAnalysis && promptSuggestions.includes('AUTHENTIC BUTTI STRUCTURE') && (
+                <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                  ℹ️ Scanned swatch directive is already included automatically when Delicate Buttis is analyzed—any duplicate block here will be auto-deduplicated to preserve Nano Banana 2.1&apos;s 20,000-character limit.
+                </p>
+              )}
             </div>
           </Card>
 
@@ -3090,6 +3247,19 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
               <p className="text-xs text-charcoal-muted mt-1">Generate poses in parallel for lightning-fast photoshoot completion</p>
             </div>
             <div className="flex flex-wrap items-center gap-3">
+              {allGeneratedList.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    document.getElementById('all-generated-images-section')?.scrollIntoView({ behavior: 'smooth' });
+                  }}
+                  className="px-3.5 py-2.5 rounded-xl bg-cream-light hover:bg-cream border border-cream-border text-xs font-bold text-charcoal flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <ImageIcon className="w-4 h-4 text-accent" />
+                  <span>All Generated ({allGeneratedList.length})</span>
+                  <ArrowDown className="w-3.5 h-3.5 text-charcoal-muted" />
+                </button>
+              )}
               {collageImagesList.length >= 2 && (
                 <Button 
                   onClick={() => setShowCollageModal(true)} 
@@ -3118,13 +3288,75 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
             </div>
           </div>
 
+          {/* Quick Preview Strip of Previous & Generated Images */}
+          {allGeneratedList.length > 0 && (
+            <div className="bg-white/90 p-4 rounded-2xl border border-cream-border shadow-xs space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ImageIcon className="w-4 h-4 text-accent" />
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-charcoal">
+                    Previously & Newly Generated Photos ({allGeneratedList.length})
+                  </h3>
+                  <span className="text-[11px] text-charcoal-muted hidden sm:inline">
+                    Regenerating saves as a new image without replacing existing ones
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    document.getElementById('all-generated-images-section')?.scrollIntoView({ behavior: 'smooth' });
+                  }}
+                  className="text-xs font-bold text-accent hover:underline cursor-pointer flex items-center gap-1"
+                >
+                  <span>View Full Gallery</span>
+                  <ArrowDown className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex items-center gap-2.5 overflow-x-auto pb-1 scrollbar-thin">
+                {allGeneratedList.map((item, idx) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => openGalleryLightbox(allLightboxItems, idx)}
+                    className="relative w-16 h-20 rounded-xl overflow-hidden border border-cream-border hover:border-accent shrink-0 group cursor-pointer bg-cream-light shadow-2xs"
+                    title={`${item.poseName}${item.totalInGroup > 1 ? ` (v${item.versionNumber})` : ''}`}
+                  >
+                    <img src={item.url} alt={item.poseName} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
+                    <span className="absolute top-1 left-1 px-1 py-0.2 rounded bg-charcoal/80 text-white text-[9px] font-bold">
+                      #{idx + 1}
+                    </span>
+                    {item.totalInGroup > 1 && (
+                      <span className="absolute bottom-1 right-1 px-1 py-0.2 rounded bg-amber-500 text-white text-[8px] font-bold">
+                        v{item.versionNumber}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Pose Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
             {template.poses.map(pose => {
-              const genKeys = Object.keys(generatedImages).filter(k => k === pose.id || k.startsWith(`${pose.id}_`));
-              const generated = genKeys.length > 0 ? generatedImages[genKeys[genKeys.length - 1]] : null;
-              const cleanImageUrl = generated?.imageUrl ? generated.imageUrl.trim().replace(/[\\'";,\s]+$/, '').replace(/%5C$/i, '') : '';
+              const poseItems = allGeneratedList.filter(item => item.matchedPoseId === pose.id);
+              const activeSlideIdx = Math.min(
+                Math.max(0, poseSlideIndex[pose.id] ?? (poseItems.length - 1)),
+                Math.max(0, poseItems.length - 1)
+              );
+              const activeItem = poseItems.length > 0 ? poseItems[activeSlideIdx] : null;
+              const cleanImageUrl = activeItem?.url || '';
               const isGenerating = generatingPose === pose.id || generatingPoseIds.has(pose.id);
+              const isSelected = selectedPoses.has(pose.id);
+              const poseLightboxItems = poseItems.map((item) => ({
+                key: item.id,
+                url: item.url,
+                label: pose.name,
+                versionLabel: poseItems.length > 1
+                  ? `v${item.versionNumber} of ${poseItems.length}${item.isLatestForPose ? ' • Latest' : ''}`
+                  : undefined,
+                poseId: pose.id,
+              }));
 
               // Fallback map if pose.previewImage is not yet set in DB
               const defaultPoseMap: Record<string, string> = {
@@ -3143,41 +3375,149 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
               const isMirrorPose = pose.name.toLowerCase().includes('mirror') || (pose.promptSnippet && pose.promptSnippet.toLowerCase().includes('mirror'));
 
               return (
-                <Card 
-                  key={pose.id} 
-                  className={`relative overflow-hidden flex flex-col group transition-all duration-300 shadow-xs hover:shadow-md cursor-pointer
-                    ${selectedPoses.has(pose.id) 
-                      ? 'border-2 border-accent ring-2 ring-accent/20' 
+                <Card
+                  key={pose.id}
+                  className={`relative overflow-hidden flex flex-col transition-all duration-300 shadow-xs hover:shadow-md
+                    ${isSelected
+                      ? 'border-2 border-accent ring-2 ring-accent/20'
                       : 'border border-cream-border hover:border-accent/40'
                     }`}
-                  onClick={() => {
-                    const newSet = new Set(selectedPoses);
-                    if (newSet.has(pose.id)) newSet.delete(pose.id);
-                    else newSet.add(pose.id);
-                    setSelectedPoses(newSet);
-                  }}
                 >
-                  {/* Selection Checkbox */}
-                  <div className="absolute top-3 right-3 z-20">
-                    <div className={`w-6 h-6 rounded-full border-2 flex items-center justify-center transition-colors shadow-sm
-                      ${selectedPoses.has(pose.id) ? 'bg-accent border-accent text-white' : 'bg-white/80 border-charcoal-light backdrop-blur-sm group-hover:border-accent'}
-                    `}>
-                      {selectedPoses.has(pose.id) && <Check className="w-3.5 h-3.5" strokeWidth={3} />}
-                    </div>
-                  </div>
+                  {/* Selection Checkbox Button (decoupled from media & action buttons) */}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      togglePoseSelection(pose.id);
+                    }}
+                    aria-label={isSelected ? `Deselect ${pose.name}` : `Select ${pose.name}`}
+                    title={isSelected ? 'Selected for batch generation (click to deselect)' : 'Select pose for batch generation'}
+                    className={`absolute top-3 right-3 z-20 w-7 h-7 rounded-full border-2 flex items-center justify-center transition-all shadow-md cursor-pointer hover:scale-110
+                      ${isSelected
+                        ? 'bg-accent border-accent text-white'
+                        : 'bg-white/90 border-charcoal-light/80 backdrop-blur-sm hover:border-accent text-transparent'
+                      }`}
+                  >
+                    <Check className="w-3.5 h-3.5" strokeWidth={3} />
+                  </button>
 
-                  <div className="aspect-square bg-cream-light relative flex items-center justify-center overflow-hidden">
-                    {cleanImageUrl ? (
+                  {/* Media Viewport (isolated click & hover hierarchy) */}
+                  <div className="aspect-square bg-cream-light relative flex items-center justify-center overflow-hidden group/media">
+                    {activeItem ? (
                       <>
-                        <img src={cleanImageUrl} alt={pose.name} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
-                        <div className="absolute top-3 left-3 px-3 py-1 z-10 rounded-full bg-charcoal/85 backdrop-blur-sm text-[10px] font-bold text-white flex items-center gap-1.5 shadow-md border border-white/10">
-                          <Sparkles className="w-3 h-3 text-accent" />
-                          <span>✨ AI Generated</span>
+                        {/* Click directly on generated image to open full inspection lightbox */}
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => openGalleryLightbox(poseLightboxItems, activeSlideIdx)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              openGalleryLightbox(poseLightboxItems, activeSlideIdx);
+                            }
+                          }}
+                          className="relative w-full h-full cursor-zoom-in focus:outline-none"
+                          title="Click image to inspect full size"
+                        >
+                          <img
+                            src={cleanImageUrl}
+                            alt={`${pose.name}${poseItems.length > 1 ? ` (v${activeItem.versionNumber})` : ''}`}
+                            className="w-full h-full object-cover group-hover/media:scale-[1.03] transition-transform duration-500"
+                          />
+                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/55 via-black/15 to-transparent" />
                         </div>
+
+                        {/* Top-left Status & Version Badges */}
+                        <div className="pointer-events-none absolute top-3 left-3 right-12 flex flex-wrap items-center gap-1.5 z-10">
+                          <div className="px-2.5 py-1 rounded-full bg-charcoal/85 backdrop-blur-sm text-[10px] font-bold text-white flex items-center gap-1.5 shadow-md border border-white/10">
+                            <Sparkles className="w-3 h-3 text-accent" />
+                            <span>✨ AI Generated</span>
+                          </div>
+                          {poseItems.length > 1 && (
+                            <div className="px-2.5 py-1 rounded-full bg-amber-500/95 backdrop-blur-sm text-[10px] font-bold text-white shadow-md border border-amber-300/40">
+                              v{activeItem.versionNumber} of {poseItems.length}{activeItem.isLatestForPose ? ' • Latest' : ''}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Slide Controls to review already generated versions before clicking Regenerate */}
+                        {poseItems.length > 1 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPoseSlideIndex(prev => ({
+                                  ...prev,
+                                  [pose.id]: (activeSlideIdx - 1 + poseItems.length) % poseItems.length,
+                                }));
+                              }}
+                              className="absolute left-2.5 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-black/65 hover:bg-black/90 text-white flex items-center justify-center shadow-lg border border-white/25 backdrop-blur-sm transition-all cursor-pointer"
+                              title="Previous generated version"
+                              aria-label="Previous generated version"
+                            >
+                              <ChevronLeft className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPoseSlideIndex(prev => ({
+                                  ...prev,
+                                  [pose.id]: (activeSlideIdx + 1) % poseItems.length,
+                                }));
+                              }}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-black/65 hover:bg-black/90 text-white flex items-center justify-center shadow-lg border border-white/25 backdrop-blur-sm transition-all cursor-pointer"
+                              title="Next generated version"
+                              aria-label="Next generated version"
+                            >
+                              <ChevronRight className="w-4 h-4" />
+                            </button>
+
+                            <div
+                              className="absolute bottom-3 left-3 z-20 flex items-center gap-1 px-2 py-1 rounded-full bg-black/65 backdrop-blur-md border border-white/20 shadow-sm max-w-[calc(100%-6.5rem)] overflow-x-auto scrollbar-none"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {poseItems.map((vItem, vIdx) => (
+                                <button
+                                  key={vItem.id}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setPoseSlideIndex(prev => ({ ...prev, [pose.id]: vIdx }));
+                                  }}
+                                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold transition-all cursor-pointer shrink-0 ${
+                                    vIdx === activeSlideIdx
+                                      ? 'bg-accent text-white shadow-xs'
+                                      : 'text-white/80 hover:text-white hover:bg-white/15'
+                                  }`}
+                                  title={`Review v${vItem.versionNumber}${vItem.isLatestForPose ? ' (Latest)' : ''}`}
+                                >
+                                  v{vItem.versionNumber}
+                                </button>
+                              ))}
+                            </div>
+                          </>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openGalleryLightbox(poseLightboxItems, activeSlideIdx);
+                          }}
+                          className="absolute bottom-3 right-3 px-2.5 py-1 rounded-full bg-black/65 hover:bg-black/90 backdrop-blur-sm text-white text-[10px] font-semibold flex items-center gap-1 transition-all border border-white/20 shadow-sm cursor-pointer z-20"
+                          title="Inspect generated photo full size"
+                        >
+                          <Maximize2 className="w-3 h-3 text-accent" />
+                          <span>Inspect</span>
+                        </button>
                       </>
                     ) : previewImgSrc ? (
-                      <div 
-                        className="relative w-full h-full overflow-hidden cursor-pointer"
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        className="relative w-full h-full overflow-hidden cursor-pointer focus:outline-none"
                         onClick={() => setPoseModal({
                           name: pose.name,
                           url: previewImgSrc,
@@ -3186,14 +3526,27 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
                           fabricFocus: pose.fabricFocus || undefined,
                           promptSnippet: pose.promptSnippet,
                         })}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setPoseModal({
+                              name: pose.name,
+                              url: previewImgSrc,
+                              description: pose.description || '',
+                              purpose: pose.purpose || undefined,
+                              fabricFocus: pose.fabricFocus || undefined,
+                              promptSnippet: pose.promptSnippet,
+                            });
+                          }
+                        }}
                       >
                         <img
                           src={previewImgSrc}
                           alt={pose.name}
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                          className="w-full h-full object-cover group-hover/media:scale-[1.03] transition-transform duration-500"
                         />
-                        <div className="absolute inset-0 bg-gradient-to-t from-charcoal/85 via-black/20 to-black/30" />
-                        <div className="absolute top-3 left-3 flex flex-wrap items-center gap-1.5">
+                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-charcoal/85 via-black/20 to-black/30" />
+                        <div className="pointer-events-none absolute top-3 left-3 right-12 flex flex-wrap items-center gap-1.5">
                           <div className="px-3 py-1 rounded-full bg-charcoal/80 backdrop-blur-md text-[10px] font-semibold text-white/95 border border-white/15 flex items-center gap-1.5 shadow-sm">
                             <Camera className="w-3.5 h-3.5 text-accent" />
                             <span>Sample Angle Reference</span>
@@ -3203,6 +3556,12 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
                               <span>🪞 Optical Physics</span>
                             </div>
                           )}
+                        </div>
+
+                        <div className="pointer-events-none absolute bottom-3 left-3 right-24 text-left">
+                          <p className="text-xs text-white/95 font-medium line-clamp-2 drop-shadow-sm leading-relaxed">
+                            {pose.description || 'Target catalog angle & drape posture'}
+                          </p>
                         </div>
 
                         <button
@@ -3218,21 +3577,26 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
                               promptSnippet: pose.promptSnippet,
                             });
                           }}
-                          className="absolute top-3 right-3 px-2.5 py-1 rounded-full bg-black/60 hover:bg-black/90 backdrop-blur-sm text-white text-[10px] font-semibold flex items-center gap-1 transition-all border border-white/20 shadow-sm cursor-pointer"
+                          className="absolute bottom-3 right-3 px-2.5 py-1 rounded-full bg-black/65 hover:bg-black/90 backdrop-blur-sm text-white text-[10px] font-semibold flex items-center gap-1 transition-all border border-white/20 shadow-sm cursor-pointer z-10"
                           title="Click to view full reference angle & optical details"
                         >
                           <Eye className="w-3 h-3 text-accent" />
                           <span>Inspect</span>
                         </button>
-
-                        <div className="absolute bottom-3 left-3 right-3 text-left">
-                          <p className="text-xs text-white/95 font-medium line-clamp-2 drop-shadow-sm leading-relaxed">
-                            {pose.description || 'Target catalog angle & drape posture'}
-                          </p>
-                        </div>
                       </div>
                     ) : (
-                      <div className="text-center p-6">
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => togglePoseSelection(pose.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            togglePoseSelection(pose.id);
+                          }
+                        }}
+                        className="w-full h-full flex flex-col items-center justify-center text-center p-6 cursor-pointer"
+                      >
                         <ImageIcon className="w-12 h-12 text-charcoal-light/30 mx-auto mb-2" />
                         <p className="text-xs text-charcoal-muted font-medium">Ready to generate</p>
                       </div>
@@ -3256,61 +3620,78 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
                       </div>
                     )}
                   </div>
+
+                  {/* Card Details (clickable to select/deselect pose) & Action Controls (non-selecting sibling) */}
                   <div className="p-4 bg-white border-t border-cream-border/60 flex flex-col justify-between gap-3 flex-1">
-                    <div className="space-y-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <p className="text-sm font-bold text-charcoal">{pose.name}</p>
-                          <span className="inline-block text-[10px] font-bold uppercase tracking-wider text-charcoal-light px-2 py-0.5 rounded-md bg-cream-light border border-cream-border">
-                            {pose.category}
-                          </span>
-                        </div>
-                        {pose.purpose && (
-                          <p className="text-[11px] text-charcoal-muted line-clamp-1 italic">
-                            🎯 {pose.purpose}
-                          </p>
-                        )}
-                        {pose.fabricFocus && (
-                          <p className="text-[10px] text-accent line-clamp-1 font-medium">
-                            ✨ Focus: {pose.fabricFocus}
-                          </p>
-                        )}
-
-                        {/* In-Card Error Feedback */}
-                        {poseErrors[pose.id] && (
-                          <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-left space-y-1">
-                            <div className="flex items-center gap-1.5 text-[11px] font-bold text-red-700">
-                              <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
-                              <span>Generation Issue</span>
-                            </div>
-                            <p className="text-[10px] text-red-700 leading-snug line-clamp-3">
-                              {poseErrors[pose.id]}
-                            </p>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleGeneratePose(pose.id);
-                              }}
-                              className="text-[10px] font-bold text-red-800 hover:text-red-950 underline cursor-pointer mt-0.5 inline-block"
-                            >
-                              Retry Generation ↺
-                            </button>
-                          </div>
-                        )}
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => togglePoseSelection(pose.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          togglePoseSelection(pose.id);
+                        }
+                      }}
+                      className="space-y-2 cursor-pointer rounded-xl p-1 -m-1 hover:bg-cream-light/60 transition-colors text-left focus:outline-none"
+                      title={isSelected ? 'Click to deselect pose' : 'Click to select pose for batch generation'}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-sm font-bold text-charcoal">{pose.name}</p>
+                        <span className="inline-block text-[10px] font-bold uppercase tracking-wider text-charcoal-light px-2 py-0.5 rounded-md bg-cream-light border border-cream-border shrink-0">
+                          {pose.category}
+                        </span>
                       </div>
+                      {pose.purpose && (
+                        <p className="text-[11px] text-charcoal-muted line-clamp-1 italic">
+                          🎯 {pose.purpose}
+                        </p>
+                      )}
+                      {pose.fabricFocus && (
+                        <p className="text-[10px] text-accent line-clamp-1 font-medium">
+                          ✨ Focus: {pose.fabricFocus}
+                        </p>
+                      )}
 
-                    <div className="flex items-center justify-between pt-1 border-t border-cream-border/40">
+                      {/* In-Card Error Feedback */}
+                      {poseErrors[pose.id] && (
+                        <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-left space-y-1">
+                          <div className="flex items-center gap-1.5 text-[11px] font-bold text-red-700">
+                            <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                            <span>Generation Issue</span>
+                          </div>
+                          <p className="text-[10px] text-red-700 leading-snug line-clamp-3">
+                            {poseErrors[pose.id]}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleGeneratePose(pose.id);
+                            }}
+                            className="text-[10px] font-bold text-red-800 hover:text-red-950 underline cursor-pointer mt-0.5 inline-block"
+                          >
+                            Retry Generation ↺
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between pt-2 border-t border-cream-border/40">
                       {previewImgSrc ? (
                         <button
                           type="button"
-                          onClick={() => setPoseModal({
-                            name: pose.name,
-                            url: previewImgSrc,
-                            description: pose.description || '',
-                            purpose: pose.purpose || undefined,
-                            fabricFocus: pose.fabricFocus || undefined,
-                            promptSnippet: pose.promptSnippet,
-                          })}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPoseModal({
+                              name: pose.name,
+                              url: previewImgSrc,
+                              description: pose.description || '',
+                              purpose: pose.purpose || undefined,
+                              fabricFocus: pose.fabricFocus || undefined,
+                              promptSnippet: pose.promptSnippet,
+                            });
+                          }}
                           className="text-[11px] font-semibold text-accent hover:text-accent-hover flex items-center gap-1 cursor-pointer transition-colors"
                         >
                           <Eye className="w-3 h-3" />
@@ -3327,8 +3708,7 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
                         <Button size="sm" onClick={(e) => { e.stopPropagation(); handleGeneratePose(pose.id); }} disabled={isGeneratingAll || isGeneratingSelected}>
                           <Sparkles className="w-3.5 h-3.5" /> Generate
                         </Button>
-                      ) : null}
-                      {cleanImageUrl && !isGenerating && (
+                      ) : (
                         <div className="flex items-center gap-2">
                           <Button
                             size="sm"
@@ -3340,6 +3720,13 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
                                 poseId: pose.id,
                                 poseName: pose.name,
                                 currentImageUrl: cleanImageUrl,
+                                versions: poseItems.map(v => ({
+                                  key: v.id,
+                                  url: v.url,
+                                  versionLabel: poseItems.length > 1
+                                    ? `v${v.versionNumber}${v.isLatestForPose ? ' (Latest)' : ''}`
+                                    : 'v1',
+                                })),
                               });
                             }}
                             disabled={isGeneratingAll || isGeneratingSelected}
@@ -3353,7 +3740,7 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              handleDownload(cleanImageUrl, `${template.name}_${pose.name}.jpg`);
+                              handleDownload(cleanImageUrl, `${template.name}_${pose.name}_v${activeItem?.versionNumber || 1}.jpg`);
                             }}
                             className="p-2 rounded-xl text-charcoal-muted hover:text-accent hover:bg-accent-bg transition-colors cursor-pointer border border-cream-border shadow-xs"
                             title="Download image"
@@ -3368,6 +3755,147 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
               );
             })}
           </div>
+
+          {/* ─── ALL GENERATED & PREVIOUS IMAGES GALLERY ─── */}
+          <div id="all-generated-images-section">
+          <Card className="p-6 space-y-5 bg-white border border-cream-border shadow-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-cream-border/60 pb-4">
+              <div>
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-accent/10 border border-accent/20 flex items-center justify-center text-accent">
+                    <ImageIcon className="w-4 h-4" />
+                  </div>
+                  <h3 className="font-display text-base font-bold text-charcoal">
+                    All Generated Images ({allGeneratedList.length})
+                  </h3>
+                  {allGeneratedList.length > 0 && (
+                    <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      Previous + Regenerated Saved
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-charcoal-muted mt-1">
+                  Every generated, previously saved, and regenerated image for this product is preserved here and included when creating a collage.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {collageImagesList.length >= 2 && (
+                  <Button
+                    type="button"
+                    onClick={() => setShowCollageModal(true)}
+                    size="sm"
+                    className="bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold"
+                    variant="ghost"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Create Collage ({collageImagesList.length})</span>
+                  </Button>
+                )}
+                {allGeneratedList.length > 0 && currentStep < steps.length - 1 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => {
+                      setCurrentStep(currentStep + 1);
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                  >
+                    <span>Next: Gallery & Collage</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {allGeneratedList.length === 0 ? (
+              <div className="py-10 text-center rounded-2xl bg-cream-light/50 border border-dashed border-cream-border">
+                <ImageIcon className="w-10 h-10 text-charcoal-light/40 mx-auto mb-2" />
+                <p className="text-sm font-semibold text-charcoal">No generated images yet</p>
+                <p className="text-xs text-charcoal-muted mt-1">
+                  Generate any pose above. Every generation and regeneration will appear here without replacing earlier versions.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
+                {allGeneratedList.map((item, idx) => (
+                  <div
+                    key={item.id}
+                    className="group relative rounded-2xl overflow-hidden border border-cream-border bg-cream-light shadow-2xs hover:border-accent/60 hover:shadow-md transition-all flex flex-col"
+                  >
+                    <div
+                      onClick={() => openGalleryLightbox(allLightboxItems, idx)}
+                      className="aspect-[3/4] relative overflow-hidden cursor-zoom-in bg-cream-light"
+                    >
+                      <img
+                        src={item.url}
+                        alt={item.poseName}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                      <div className="absolute top-2 left-2 flex items-center gap-1 z-10 pointer-events-none">
+                        <span className="px-2 py-0.5 rounded-md bg-charcoal/85 text-white text-[10px] font-bold shadow-xs">
+                          #{idx + 1}
+                        </span>
+                        {item.totalInGroup > 1 && (
+                          <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold shadow-xs ${item.isLatestForPose ? 'bg-accent text-white' : 'bg-amber-500 text-white'}`}>
+                            v{item.versionNumber}{item.isLatestForPose ? ' • Latest' : ''}
+                          </span>
+                        )}
+                      </div>
+                      <div className="absolute top-2 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity z-10">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openGalleryLightbox(allLightboxItems, idx);
+                          }}
+                          className="p-1.5 rounded-lg bg-black/70 hover:bg-white text-white hover:text-charcoal transition-colors cursor-pointer"
+                          title="View full size"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const safeName = item.poseName.replace(/[^a-z0-9]+/gi, '_');
+                            handleDownload(item.url, `${template.name}_${safeName}_v${item.versionNumber}.jpg`);
+                          }}
+                          className="p-1.5 rounded-lg bg-black/70 hover:bg-white text-white hover:text-charcoal transition-colors cursor-pointer"
+                          title="Download photo"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (confirm(`Remove Photo #${idx + 1} (${item.poseName}) from generated gallery?`)) {
+                              handleDeleteGeneratedImage(item.id);
+                            }
+                          }}
+                          className="p-1.5 rounded-lg bg-black/70 hover:bg-red-600 text-white transition-colors cursor-pointer"
+                          title="Remove photo"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="p-2.5 bg-white border-t border-cream-border/60">
+                      <p className="text-[11px] font-bold text-charcoal truncate" title={item.poseName}>
+                        {item.poseName}
+                      </p>
+                      <p className="text-[10px] text-charcoal-muted truncate">
+                        {item.totalInGroup > 1
+                          ? `Version ${item.versionNumber} of ${item.totalInGroup}`
+                          : (item.matchedPoseId ? 'Generated Pose' : 'Saved / Previous Photo')}
+                      </p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+          </div>
         </div>
       )}
 
@@ -3380,26 +3908,27 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
             </div>
             <h2 className="font-display text-2xl font-extrabold text-charcoal">Your Photoshoot is Complete!</h2>
             <p className="mt-2 text-sm text-charcoal-muted max-w-md mx-auto">
-              {Object.keys(generatedImages).length} of {template.poses.length} poses generated successfully.
+              {allGeneratedList.length} generated {allGeneratedList.length === 1 ? 'image' : 'images'} ready across {template.poses.length} template poses.
             </p>
 
             <div className="mt-8 flex flex-col sm:flex-row justify-center items-center gap-4 flex-wrap">
               <Button
                 onClick={() => {
-                  Object.entries(generatedImages).forEach(([poseId, data]) => {
-                    const pose = template.poses.find(p => p.id === poseId);
-                    if (data.imageUrl) handleDownload(data.imageUrl, `${template.name}_${pose?.name || poseId}.jpg`);
+                  allGeneratedList.forEach((item, idx) => {
+                    const safeName = item.poseName.replace(/[^a-z0-9]+/gi, '_');
+                    handleDownload(item.url, `${template.name}_${safeName}_#${idx + 1}.jpg`);
                   });
                 }}
+                disabled={allGeneratedList.length === 0}
                 size="lg"
               >
-                <Download className="w-4 h-4" /> Download All HD Images
+                <Download className="w-4 h-4" /> Download All HD Images ({allGeneratedList.length})
               </Button>
 
               <Button
                 onClick={handleExportToGooglePhotos}
                 loading={exportingGooglePhotos}
-                disabled={exportingGooglePhotos || Object.keys(generatedImages).length === 0}
+                disabled={exportingGooglePhotos || allGeneratedList.length === 0}
                 size="lg"
                 className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold shadow-md flex items-center gap-2"
                 title={`Save all generated images to Cloudflare R2 and Google Photos in album "${product?.code1 || stockCode || 'Code1'}"`}
@@ -3419,7 +3948,7 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
                   size="lg"
                   className="bg-gradient-to-r from-amber-500 via-rose-500 to-violet-600 hover:opacity-95 text-white font-bold shadow-md"
                 >
-                  <Sparkles className="w-4 h-4" /> Create Wholesale Collage Sheet
+                  <Sparkles className="w-4 h-4" /> Create Wholesale Collage Sheet ({collageImagesList.length})
                 </Button>
               )}
             </div>
@@ -3460,30 +3989,66 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
             )}
           </Card>
 
-          {/* Gallery Grid */}
+          {/* Gallery Grid — Shows ALL generated, previous, and regenerated images */}
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-6">
-            {template.poses.map(pose => {
-              const genKeys = Object.keys(generatedImages).filter(k => k === pose.id || k.startsWith(`${pose.id}_`));
-              const gen = genKeys.length > 0 ? generatedImages[genKeys[genKeys.length - 1]] : null;
-              const cleanGenUrl = gen?.imageUrl ? gen.imageUrl.trim().replace(/[\\'";,\s]+$/, '').replace(/%5C$/i, '') : '';
-              if (!cleanGenUrl) return null;
-              return (
-                <div key={pose.id} className="group relative rounded-2xl overflow-hidden shadow-sm border border-cream-border">
-                  <img src={cleanGenUrl} alt={pose.name} className="w-full aspect-square object-cover group-hover:scale-105 transition-transform duration-300" />
-                  <div className="absolute inset-0 bg-charcoal/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
-                    <button
-                      onClick={() => handleDownload(cleanGenUrl, `${template.name}_${pose.name}.jpg`)}
-                      className="p-3 bg-white rounded-xl shadow-lg hover:bg-cream transition-colors cursor-pointer"
-                    >
-                      <Download className="w-5 h-5 text-charcoal" />
-                    </button>
-                  </div>
-                  <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-charcoal/80 to-transparent p-3">
-                    <p className="text-xs text-white font-semibold">{pose.name}</p>
-                  </div>
+            {allGeneratedList.map((item, idx) => (
+              <div key={item.id} className="group relative rounded-2xl overflow-hidden shadow-sm border border-cream-border bg-cream-light">
+                <img
+                  src={item.url}
+                  alt={item.poseName}
+                  onClick={() => openGalleryLightbox(allLightboxItems, idx)}
+                  className="w-full aspect-square object-cover group-hover:scale-105 transition-transform duration-300 cursor-zoom-in"
+                />
+                <div className="absolute top-2.5 left-2.5 flex items-center gap-1 z-10 pointer-events-none">
+                  <span className="px-2 py-0.5 rounded-md bg-charcoal/85 text-white text-[10px] font-bold">
+                    #{idx + 1}
+                  </span>
+                  {item.totalInGroup > 1 && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-amber-500 text-white text-[10px] font-bold">
+                      v{item.versionNumber}
+                    </span>
+                  )}
                 </div>
-              );
-            })}
+                <div className="absolute inset-0 bg-charcoal/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2 pointer-events-none">
+                  <button
+                    type="button"
+                    onClick={() => openGalleryLightbox(allLightboxItems, idx)}
+                    className="p-3 bg-white rounded-xl shadow-lg hover:bg-cream transition-colors cursor-pointer pointer-events-auto"
+                    title="View full size"
+                  >
+                    <Eye className="w-5 h-5 text-charcoal" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const safeName = item.poseName.replace(/[^a-z0-9]+/gi, '_');
+                      handleDownload(item.url, `${template.name}_${safeName}_#${idx + 1}.jpg`);
+                    }}
+                    className="p-3 bg-white rounded-xl shadow-lg hover:bg-cream transition-colors cursor-pointer pointer-events-auto"
+                    title="Download image"
+                  >
+                    <Download className="w-5 h-5 text-charcoal" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (confirm(`Remove Photo #${idx + 1} (${item.poseName})?`)) {
+                        handleDeleteGeneratedImage(item.id);
+                      }
+                    }}
+                    className="p-3 bg-white rounded-xl shadow-lg hover:bg-red-50 transition-colors cursor-pointer pointer-events-auto"
+                    title="Remove photo"
+                  >
+                    <Trash2 className="w-5 h-5 text-red-600" />
+                  </button>
+                </div>
+                <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-charcoal/85 to-transparent p-3 pointer-events-none">
+                  <p className="text-xs text-white font-semibold truncate">
+                    {item.poseName}{item.totalInGroup > 1 ? ` (v${item.versionNumber})` : ''}
+                  </p>
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -3905,20 +4470,107 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
               </button>
             </div>
 
-            {/* Thumbnail Preview of current output */}
-            {regenerateModal.currentImageUrl && (
-              <div className="flex items-center gap-3 p-3 rounded-2xl bg-cream-light/60 border border-cream-border">
-                <img 
-                  src={regenerateModal.currentImageUrl} 
-                  alt="Current output" 
-                  className="w-14 h-14 rounded-xl object-cover border border-cream-border shadow-2xs shrink-0" 
-                />
-                <div className="text-xs text-charcoal-muted space-y-0.5">
-                  <p className="font-semibold text-charcoal text-[13px]">Current Generated Result</p>
-                  <p className="text-[11px] leading-tight">Add suggestions below to fix draping, borders, lighting, or fabric placement.</p>
+            {/* Thumbnail Preview & Version Slider of already-generated outputs */}
+            {(regenerateModal.currentImageUrl || (regenerateModal.versions && regenerateModal.versions.length > 0)) && (() => {
+              const versions = regenerateModal.versions && regenerateModal.versions.length > 0
+                ? regenerateModal.versions
+                : regenerateModal.currentImageUrl
+                  ? [{ key: 'current', url: regenerateModal.currentImageUrl, versionLabel: 'Current' }]
+                  : [];
+              const currentIdx = Math.max(
+                0,
+                versions.findIndex(v => v.url === regenerateModal.currentImageUrl)
+              );
+              const activeVer = versions[currentIdx];
+              const lightboxItems = versions.map(v => ({
+                key: v.key,
+                url: v.url,
+                label: regenerateModal.poseName,
+                versionLabel: v.versionLabel,
+                poseId: regenerateModal.poseId,
+              }));
+
+              return (
+                <div className="p-3 rounded-2xl bg-cream-light/60 border border-cream-border space-y-2.5">
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => openGalleryLightbox(lightboxItems, currentIdx)}
+                      className="relative w-16 h-16 rounded-xl overflow-hidden border border-cream-border shadow-2xs shrink-0 group cursor-zoom-in"
+                      title="Click to inspect full image"
+                    >
+                      <img
+                        src={activeVer?.url || regenerateModal.currentImageUrl}
+                        alt="Generated version preview"
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                      />
+                      <span className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                        <Maximize2 className="w-4 h-4 text-white" />
+                      </span>
+                    </button>
+                    <div className="text-xs text-charcoal-muted space-y-0.5 flex-1 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="font-semibold text-charcoal text-[13px] truncate">
+                          {versions.length > 1 ? `Reviewing ${activeVer?.versionLabel || 'Generated'} (${currentIdx + 1}/${versions.length})` : 'Current Generated Result'}
+                        </p>
+                        {versions.length > 1 && (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const prevIdx = (currentIdx - 1 + versions.length) % versions.length;
+                                setRegenerateModal(prev => prev ? { ...prev, currentImageUrl: versions[prevIdx].url } : prev);
+                              }}
+                              className="p-1 rounded-lg bg-white hover:bg-cream border border-cream-border text-charcoal cursor-pointer"
+                              title="Previous version"
+                            >
+                              <ChevronLeft className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextIdx = (currentIdx + 1) % versions.length;
+                                setRegenerateModal(prev => prev ? { ...prev, currentImageUrl: versions[nextIdx].url } : prev);
+                              }}
+                              className="p-1 rounded-lg bg-white hover:bg-cream border border-cream-border text-charcoal cursor-pointer"
+                              title="Next version"
+                            >
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      <p className="text-[11px] leading-tight">
+                        Add suggestions below to refine draping, borders, or fabric placement. The new result is saved separately without replacing earlier versions.
+                      </p>
+                    </div>
+                  </div>
+
+                  {versions.length > 1 && (
+                    <div className="flex items-center gap-2 overflow-x-auto pt-1 scrollbar-thin">
+                      {versions.map((ver, vIdx) => (
+                        <button
+                          key={ver.key}
+                          type="button"
+                          onClick={() => setRegenerateModal(prev => prev ? { ...prev, currentImageUrl: ver.url } : prev)}
+                          className={`relative w-11 h-11 rounded-lg overflow-hidden border-2 shrink-0 cursor-pointer transition-all ${
+                            vIdx === currentIdx
+                              ? 'border-accent ring-2 ring-accent/25'
+                              : 'border-cream-border opacity-75 hover:opacity-100'
+                          }`}
+                          title={ver.versionLabel}
+                        >
+                          <img src={ver.url} alt={ver.versionLabel} className="w-full h-full object-cover" />
+                          <span className="absolute bottom-0 inset-x-0 bg-black/70 text-white text-[8px] font-bold text-center py-0.2 truncate">
+                            {ver.versionLabel.replace(' (Latest)', '*')}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Quick Suggestion Chips */}
             <div className="space-y-2">
@@ -4020,6 +4672,187 @@ function AdminGenerateContent({ templateId }: { templateId: string }) {
           isScanning={analyzingSwatch}
         />
       )}
+
+      {/* Generated Photo Fullscreen Inspect & Slide Lightbox */}
+      {mounted && galleryLightbox && galleryLightbox.items.length > 0 && typeof document !== 'undefined' && (() => {
+        const total = galleryLightbox.items.length;
+        const safeIdx = Math.min(Math.max(0, galleryLightbox.activeIndex), total - 1);
+        const activeItem = galleryLightbox.items[safeIdx];
+        if (!activeItem) return null;
+        const safeVerSlug = activeItem.versionLabel ? `_${activeItem.versionLabel.replace(/[^a-z0-9]+/gi, '_')}` : '';
+
+        return createPortal(
+          <div
+            className="fixed inset-0 z-[170] bg-charcoal/90 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 animate-fade-in"
+            onClick={() => setGalleryLightbox(null)}
+          >
+            <div
+              className="relative w-full max-w-4xl max-h-[94vh] bg-white rounded-3xl overflow-hidden shadow-2xl border border-cream-border flex flex-col"
+              onClick={e => e.stopPropagation()}
+            >
+              {/* Lightbox Header */}
+              <div className="p-3.5 sm:px-6 border-b border-cream-border flex flex-wrap items-center justify-between gap-3 bg-white">
+                <div className="min-w-0">
+                  <h3 className="font-display font-bold text-base text-charcoal flex flex-wrap items-center gap-2">
+                    <span className="truncate">{activeItem.label}</span>
+                    {activeItem.versionLabel && (
+                      <Badge variant="accent">{activeItem.versionLabel}</Badge>
+                    )}
+                    {total > 1 && (
+                      <span className="px-2 py-0.5 rounded-full bg-cream text-charcoal-light text-[11px] font-bold border border-cream-border">
+                        {safeIdx + 1} / {total}
+                      </span>
+                    )}
+                  </h3>
+                  <p className="text-xs text-charcoal-muted">
+                    Click photo to zoom{total > 1 ? ' • Use ← / → keys or arrows to slide' : ''}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1.5 sm:gap-2">
+                  {/* Zoom Controls */}
+                  <div className="flex items-center bg-cream-light border border-cream-border rounded-xl p-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGalleryLightbox(prev =>
+                          prev ? { ...prev, zoom: Math.max(1, Number((prev.zoom - 0.25).toFixed(2))) } : prev
+                        )
+                      }
+                      disabled={galleryLightbox.zoom <= 1}
+                      className="p-1.5 rounded-lg text-charcoal hover:bg-white disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                      title="Zoom out"
+                    >
+                      <ZoomOut className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGalleryLightbox(prev => (prev ? { ...prev, zoom: 1 } : prev))
+                      }
+                      className="px-2 text-[11px] font-bold text-charcoal hover:text-accent cursor-pointer min-w-[3.2rem] text-center"
+                      title="Reset zoom (100%)"
+                    >
+                      {Math.round(galleryLightbox.zoom * 100)}%
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGalleryLightbox(prev =>
+                          prev ? { ...prev, zoom: Math.min(2.5, Number((prev.zoom + 0.25).toFixed(2))) } : prev
+                        )
+                      }
+                      disabled={galleryLightbox.zoom >= 2.5}
+                      className="p-1.5 rounded-lg text-charcoal hover:bg-white disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                      title="Zoom in"
+                    >
+                      <ZoomIn className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleDownload(activeItem.url, `${template.name}_${activeItem.label}${safeVerSlug}.jpg`)}
+                    className="px-3 py-1.5 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Download</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGalleryLightbox(null)}
+                    className="p-2 rounded-xl hover:bg-cream text-charcoal-muted hover:text-charcoal cursor-pointer"
+                    title="Close preview (Esc)"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Lightbox Main Image Stage */}
+              <div className="relative flex-1 min-h-0 bg-charcoal/95 flex overflow-auto p-4">
+                {total > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setGalleryLightbox(prev =>
+                          prev ? { ...prev, activeIndex: (safeIdx - 1 + total) % total, zoom: 1 } : prev
+                        );
+                      }}
+                      className="fixed sm:absolute left-4 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full bg-black/70 hover:bg-black text-white border border-white/25 flex items-center justify-center shadow-xl backdrop-blur-sm cursor-pointer transition-all"
+                      title="Previous image (Left Arrow)"
+                    >
+                      <ChevronLeft className="w-5 h-5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setGalleryLightbox(prev =>
+                          prev ? { ...prev, activeIndex: (safeIdx + 1) % total, zoom: 1 } : prev
+                        );
+                      }}
+                      className="fixed sm:absolute right-4 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full bg-black/70 hover:bg-black text-white border border-white/25 flex items-center justify-center shadow-xl backdrop-blur-sm cursor-pointer transition-all"
+                      title="Next image (Right Arrow)"
+                    >
+                      <ChevronRight className="w-5 h-5" />
+                    </button>
+                  </>
+                )}
+
+                <img
+                  src={activeItem.url}
+                  alt={activeItem.label}
+                  onClick={() =>
+                    setGalleryLightbox(prev =>
+                      prev ? { ...prev, zoom: prev.zoom > 1 ? 1 : 1.75 } : prev
+                    )
+                  }
+                  style={
+                    galleryLightbox.zoom > 1
+                      ? { height: `${Math.round(68 * galleryLightbox.zoom)}vh`, width: 'auto', maxWidth: 'none' }
+                      : undefined
+                  }
+                  className={`m-auto rounded-xl shadow-2xl transition-all select-none ${
+                    galleryLightbox.zoom > 1
+                      ? 'cursor-zoom-out'
+                      : 'max-h-[68vh] max-w-full object-contain cursor-zoom-in'
+                  }`}
+                />
+              </div>
+
+              {/* Bottom Version / Photo Thumbnail Strip */}
+              {total > 1 && (
+                <div className="px-4 py-2.5 bg-white border-t border-cream-border flex items-center gap-2 overflow-x-auto scrollbar-thin">
+                  {galleryLightbox.items.map((item, idx) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() =>
+                        setGalleryLightbox(prev => (prev ? { ...prev, activeIndex: idx, zoom: 1 } : prev))
+                      }
+                      className={`relative w-12 h-14 rounded-lg overflow-hidden border-2 shrink-0 cursor-pointer transition-all ${
+                        idx === safeIdx
+                          ? 'border-accent ring-2 ring-accent/25 scale-105'
+                          : 'border-cream-border opacity-70 hover:opacity-100'
+                      }`}
+                      title={`${item.label}${item.versionLabel ? ` (${item.versionLabel})` : ''}`}
+                    >
+                      <img src={item.url} alt={item.label} className="w-full h-full object-cover" />
+                      <span className="absolute bottom-0 inset-x-0 bg-black/75 text-white text-[9px] font-bold text-center py-0.2 truncate px-0.5">
+                        {item.versionLabel ? item.versionLabel.split(' ')[0] : `#${idx + 1}`}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>,
+          document.body
+        );
+      })()}
 
       {/* Collage Studio Modal */}
       {showCollageModal && (

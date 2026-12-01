@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { auth } from '@/lib/auth';
 import { uploadGeneratedAsset, isStorageConfigured } from '@/lib/storage';
+import { appendGeneratedImageEntry } from '@/lib/generated-images';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
@@ -161,43 +162,42 @@ export async function POST(
       }
     }
 
-    // Update just that pose's image in the order
-    const existingImages = (order.generatedImages as Record<string, any>) || {};
-    const updatedImages = {
-      ...existingImages,
-      [poseId]: {
-        imageUrl: newImageUrl,
-        prompt: generateData.prompt || existingImages[poseId]?.prompt || '',
-        generatedAt: new Date().toISOString(),
-      },
-    };
+    // Append regenerated image as a new entry without replacing previous images
+    const { generatedImages: updatedImages } = appendGeneratedImageEntry(
+      order.generatedImages,
+      poseId,
+      newImageUrl,
+      { prompt: generateData.prompt || '' }
+    );
 
     await prisma.customerOrder.update({
       where: { id: orderId },
       data: { generatedImages: updatedImages as any },
     });
 
-    // Synchronize to Product inventory
+    // Synchronize to Product inventory without replacing previous images
     try {
       const targetProduct = (order as any).productId
         ? await prisma.product.findUnique({ where: { id: (order as any).productId } })
         : (order.stockCode ? await prisma.product.findFirst({ where: { OR: [{ stockCode: order.stockCode }, { code1: order.stockCode }] } }) : null);
 
       if (targetProduct) {
-        const prodGen = (targetProduct.generatedImages as Record<string, any>) || {};
-        const mergedProd = {
-          ...prodGen,
-          [poseId]: {
-            imageUrl: newImageUrl,
-            prompt: generateData.prompt || '',
-            generatedAt: new Date().toISOString(),
-          },
-        };
+        const { generatedImages: mergedProd } = appendGeneratedImageEntry(
+          targetProduct.generatedImages,
+          poseId,
+          newImageUrl,
+          { prompt: generateData.prompt || '' }
+        );
+        const currentCover = targetProduct.coverImageUrl;
+        const shouldSetCover =
+          !currentCover ||
+          currentCover.includes('tempfile') ||
+          currentCover.includes('aiquickdraw');
         await prisma.product.update({
           where: { id: targetProduct.id },
           data: {
             generatedImages: mergedProd as any,
-            coverImageUrl: (!targetProduct.coverImageUrl || targetProduct.coverImageUrl === prodGen[poseId]?.imageUrl) ? newImageUrl : targetProduct.coverImageUrl,
+            coverImageUrl: shouldSetCover ? newImageUrl : currentCover,
           },
         });
         console.log(`[Regenerate] Synced regenerated pose ${poseId} to Product ${targetProduct.stockCode}`);

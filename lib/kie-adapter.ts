@@ -8,6 +8,12 @@
  * - GPT Image / Generic Image-to-Image: requires input_urls, negative_prompt, aspect_ratio.
  */
 
+import {
+  enforceKiePromptBudget,
+  isKieLengthLimitError,
+  type KiePromptBudgetResult,
+} from './kie-prompt-budget';
+
 export interface KieTaskInputOptions {
   modelId: string;
   prompt: string;
@@ -16,6 +22,7 @@ export interface KieTaskInputOptions {
   aspectRatio?: string;
   resolution?: string; // '1K' | '2K' | '4K' | '1080p'
   callBackUrl?: string;
+  promptLimitOverride?: number;
 }
 
 export interface KieTaskPayload {
@@ -24,7 +31,10 @@ export interface KieTaskPayload {
   input: Record<string, any>;
 }
 
-export function buildKieTaskPayload(options: KieTaskInputOptions): KieTaskPayload {
+function buildPayloadWithBudget(options: KieTaskInputOptions): {
+  payload: KieTaskPayload;
+  budget: KiePromptBudgetResult;
+} {
   const {
     modelId,
     prompt,
@@ -113,10 +123,201 @@ export function buildKieTaskPayload(options: KieTaskInputOptions): KieTaskPayloa
     }
   }
 
+  const budget = enforceKiePromptBudget(
+    String(inputPayload.prompt || ''),
+    actualModel,
+    options.promptLimitOverride
+  );
+  inputPayload.prompt = budget.prompt;
+
+  if (budget.compacted) {
+    console.warn(
+      `[Kie Prompt Budget] Compacted ${actualModel} prompt (${budget.originalLength} -> ${budget.finalLength} chars, limit ${budget.limit}; stages: ${budget.stagesApplied.join(', ')})`
+    );
+  }
+
   return {
-    model: actualModel,
-    callBackUrl,
-    input: inputPayload,
+    payload: {
+      model: actualModel,
+      callBackUrl,
+      input: inputPayload,
+    },
+    budget,
   };
+}
+
+/**
+ * Formats the Kie.ai task payload and enforces the target model's safe prompt budget.
+ */
+export function buildKieTaskPayload(options: KieTaskInputOptions): KieTaskPayload {
+  return buildPayloadWithBudget(options).payload;
+}
+
+export interface KieTaskSubmitSuccess {
+  ok: true;
+  submitText: string;
+  submitData: any;
+  taskId: string;
+  finalPromptLength: number;
+  budget: KiePromptBudgetResult;
+}
+
+export interface KieTaskSubmitFailure {
+  ok: false;
+  httpStatus: number;
+  error: string;
+  code?: number;
+  needsKey?: boolean;
+  needsCredits?: boolean;
+  raw?: any;
+}
+
+/**
+ * Submits a createTask request to Kie.ai with automatic busy backoff and a single
+ * stricter budget-compaction retry if Kie.ai reports a 422 text length error.
+ */
+export async function submitKieTaskWithBudget(params: {
+  taskOptions: KieTaskInputOptions;
+  bearerToken: string;
+  endpoint?: string;
+  maxBusyRetries?: number;
+}): Promise<KieTaskSubmitSuccess | KieTaskSubmitFailure> {
+  const {
+    taskOptions,
+    bearerToken,
+    endpoint = 'https://api.kie.ai/api/v1/jobs/createTask',
+    maxBusyRetries = 3,
+  } = params;
+
+  let { payload: kieRequestBody, budget } = buildPayloadWithBudget(taskOptions);
+  let busyAttempt = 0;
+  let retriedLength = false;
+
+  while (true) {
+    let submitRes: Response;
+    let submitText = '';
+
+    try {
+      submitRes = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${bearerToken}`,
+        },
+        body: JSON.stringify(kieRequestBody),
+      });
+
+      submitText = await submitRes.text();
+      console.log(`[Kie.ai] Submit attempt ${busyAttempt + 1} status: ${submitRes.status}`);
+    } catch (netErr: any) {
+      busyAttempt += 1;
+      console.warn(`[Kie.ai] Network error on attempt ${busyAttempt}:`, netErr?.message);
+      if (busyAttempt < maxBusyRetries) {
+        await new Promise(r => setTimeout(r, busyAttempt * 2000));
+        continue;
+      }
+      throw netErr;
+    }
+
+    let submitData: any = null;
+    try {
+      submitData = JSON.parse(submitText);
+    } catch {
+      submitData = null;
+    }
+
+    // Auto-heal if Kie.ai rejects for text length despite initial budget cap
+    if (
+      isKieLengthLimitError(submitRes.status, submitText, submitData?.code) &&
+      !retriedLength
+    ) {
+      retriedLength = true;
+      const stricterLimit = Math.max(
+        4000,
+        Math.min(budget.finalLength - 1500, Math.floor(budget.finalLength * 0.85))
+      );
+      console.warn(
+        `[Kie.ai] Prompt length error (status ${submitRes.status}, code ${submitData?.code}). Re-compacting to <= ${stricterLimit} chars and retrying once...`
+      );
+      const rebuilt = buildPayloadWithBudget({
+        ...taskOptions,
+        promptLimitOverride: stricterLimit,
+      });
+      kieRequestBody = rebuilt.payload;
+      budget = rebuilt.budget;
+      continue;
+    }
+
+    if (!submitRes.ok) {
+      const isBusy =
+        submitRes.status === 429 ||
+        submitRes.status === 503 ||
+        submitRes.status === 502 ||
+        submitText.toLowerCase().includes('busy');
+      busyAttempt += 1;
+      if (isBusy && busyAttempt < maxBusyRetries) {
+        console.warn(`[Kie.ai] Server busy on attempt ${busyAttempt}. Retrying in ${busyAttempt * 2000}ms...`);
+        await new Promise(r => setTimeout(r, busyAttempt * 2000));
+        continue;
+      }
+      return {
+        ok: false,
+        httpStatus: submitRes.status || 500,
+        error: `Kie.ai Submit Error (${submitRes.status || 500}): ${submitText}`,
+      };
+    }
+
+    if (!submitData) {
+      return {
+        ok: false,
+        httpStatus: 500,
+        error: `Kie.ai returned non-JSON response: ${submitText}`,
+      };
+    }
+
+    if (submitData.code && submitData.code !== 200) {
+      const rawMsg = submitData.msg || submitData.error || submitText;
+      console.error(`[Kie.ai Error] Code ${submitData.code}: ${rawMsg}`);
+      let userFriendlyMsg = `Kie.ai Error (${submitData.code}): ${rawMsg}`;
+      if (submitData.code === 401) {
+        userFriendlyMsg = `Kie.ai API key is expired or invalid. Please configure an active KIE_API_KEY from https://kie.ai/api-key. (Details: ${rawMsg})`;
+      } else if (submitData.code === 402) {
+        userFriendlyMsg = `Kie.ai account balance is insufficient (Credits depleted). Please top up credits at https://kie.ai/credits to continue generating. (Details: ${rawMsg})`;
+      }
+      return {
+        ok: false,
+        httpStatus: 400,
+        error: userFriendlyMsg,
+        code: submitData.code,
+        needsKey: submitData.code === 401,
+        needsCredits: submitData.code === 402,
+        raw: submitData,
+      };
+    }
+
+    const taskId =
+      submitData?.data?.taskId ||
+      submitData?.data?.id ||
+      submitData?.data?.task_id ||
+      submitData?.task_id ||
+      submitData?.id ||
+      submitData?.taskId;
+    if (!taskId) {
+      return {
+        ok: false,
+        httpStatus: 500,
+        error: `No task ID found in Kie.ai response: ${submitText}`,
+      };
+    }
+
+    return {
+      ok: true,
+      submitText,
+      submitData,
+      taskId,
+      finalPromptLength: budget.finalLength,
+      budget,
+    };
+  }
 }
 

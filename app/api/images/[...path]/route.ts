@@ -45,12 +45,12 @@ export async function GET(
       const modelsBucket = (process.env.R2_MODELS_BUCKET || process.env.R2_BUCKET_NAME || 'models').trim();
       const rawOrder = key.includes('models')
         ? [modelsBucket, imagesBucket, generatedBucket]
-        : key.includes('generated')
+        : key.includes('generated') || key.includes('coutureai/')
         ? [generatedBucket, imagesBucket, modelsBucket]
         : [imagesBucket, generatedBucket, modelsBucket];
       const bucketsToCheck = Array.from(new Set(rawOrder.filter(Boolean)));
 
-      for (const bucket of bucketsToCheck) {
+      for (const bucket of Array.from(new Set(bucketsToCheck))) {
         try {
           const s3Res = await s3Client.send(
             new GetObjectCommand({
@@ -67,6 +67,8 @@ export async function GET(
               headers: {
                 'Content-Type': contentType,
                 'Cache-Control': 'public, max-age=31536000, immutable',
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Allow-Methods': 'GET, OPTIONS',
               },
             });
           }
@@ -95,6 +97,8 @@ export async function GET(
         headers: {
           'Content-Type': contentType,
           'Cache-Control': 'public, max-age=31536000, immutable',
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, OPTIONS',
         },
       });
     }

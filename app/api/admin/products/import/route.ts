@@ -254,7 +254,7 @@ export async function POST(req: NextRequest) {
         finalSizeInventory = ensureVariantStockCodes(finalSizeInventory, item.code1 || stockCode);
       }
 
-      const productPayload = {
+      const productPayload: Record<string, any> = {
         stockCode: stockCode, // Updates to latest stock code if new batch arrives
         productName: item.productName || `Product ${stockCode}`,
         productDescription: item.productDescription,
@@ -284,7 +284,30 @@ export async function POST(req: NextRequest) {
       };
 
       if (existing) {
-        toUpdate.push({ existingId: existing.id, data: productPayload, stockCode });
+        // When the sheet specifies which header columns were present, avoid wiping omitted columns to null
+        const present = Array.isArray(item.presentFields) && item.presentFields.length > 0
+          ? new Set(item.presentFields)
+          : null;
+        const updatePayload: Record<string, any> = {
+          stockCode: productPayload.stockCode,
+          length_Size: finalLengthSize,
+          sizeInventory: finalSizeInventory,
+          quantity: finalQuantity,
+          ...(designGroupId ? { designGroupId } : {}),
+        };
+        const optionalFields: string[] = [
+          'productName', 'productDescription', 'color', 'clothType',
+          'unitPrice', 'retailPrice', 'dealerPrice', 'code1', 'productCode',
+          'location', 'embroideryType', 'cutStyle', 'border', 'kurtaLength', 'pantStyle',
+          'whatsappRetail', 'whatsappWholesale', 'instagramCaption', 'facebookCaption',
+          'shopifyTitle', 'whatsappCatalogueTitle',
+        ];
+        for (const f of optionalFields) {
+          if (!present || present.has(f)) {
+            updatePayload[f] = productPayload[f];
+          }
+        }
+        toUpdate.push({ existingId: existing.id, data: updatePayload, stockCode });
       } else {
         toCreate.push({
           ...productPayload,

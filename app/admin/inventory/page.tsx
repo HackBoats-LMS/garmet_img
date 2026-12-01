@@ -90,6 +90,7 @@ export default function AdminInventoryPage() {
   const [categoryId, setCategoryId] = useState('');
   const [subCategoryId, setSubCategoryId] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [retailPriceFilter, setRetailPriceFilter] = useState<'' | 'missing' | 'has'>('');
   const [syncFilter, setSyncFilter] = useState<'' | 'synced' | 'modified' | 'unsynced'>('');
   const [missingImage, setMissingImage] = useState<'' | 'true' | 'false'>('');
   const [missingPrice, setMissingPrice] = useState<'' | 'true' | 'false'>('');
@@ -104,6 +105,8 @@ export default function AdminInventoryPage() {
   const [globalStats, setGlobalStats] = useState<InventoryStats | null>(null);
   const [facets, setFacets] = useState<{ clothTypes: string[]; colors: string[] }>({ clothTypes: [], colors: [] });
   const [uncategorizedCount, setUncategorizedCount] = useState<number | null>(null);
+  const [missingRetailCount, setMissingRetailCount] = useState<number | null>(null);
+  const fetchAbortRef = useRef<AbortController | null>(null);
 
   // Quick qty edit
   const [editingQty, setEditingQty] = useState<string | null>(null);
@@ -230,8 +233,10 @@ export default function AdminInventoryPage() {
         }
       }
 
+      const missingRetailInBatch = validProducts.filter(p => p.retailPrice == null || p.retailPrice <= 0).length;
+
       setImportResult({
-        message: `Import complete — ${totalCreated} created, ${totalUpdated} updated, ${totalSkipped} skipped${allErrors.length > 0 ? ` (${allErrors.length} warnings)` : ''}`,
+        message: `Import complete — ${totalCreated} created, ${totalUpdated} updated, ${totalSkipped} skipped${missingRetailInBatch > 0 ? ` • ${missingRetailInBatch} without retail price` : ''}${allErrors.length > 0 ? ` (${allErrors.length} warnings)` : ''}`,
         success: true,
       });
       fetchProducts();
@@ -260,6 +265,9 @@ export default function AdminInventoryPage() {
     }
     if (sp.get('subCategoryId')) setSubCategoryId(sp.get('subCategoryId') || '');
     if (sp.get('status')) setStatusFilter(sp.get('status') || '');
+    const rp = sp.get('retailPrice');
+    if (rp === 'missing' || rp === 'has') setRetailPriceFilter(rp);
+    else if (sp.get('withoutRetailPrice') === 'true') setRetailPriceFilter('missing');
     const sync = sp.get('syncStatus');
     if (sync === 'synced' || sync === 'modified' || sync === 'unsynced') setSyncFilter(sync);
     const mi = sp.get('missingImage');
@@ -289,6 +297,7 @@ export default function AdminInventoryPage() {
     if (categoryId) params.set('categoryId', categoryId);
     if (subCategoryId) params.set('subCategoryId', subCategoryId);
     if (statusFilter) params.set('status', statusFilter);
+    if (retailPriceFilter) params.set('retailPrice', retailPriceFilter);
     if (syncFilter) params.set('syncStatus', syncFilter);
     if (missingImage) params.set('missingImage', missingImage);
     if (missingPrice) params.set('missingPrice', missingPrice);
@@ -301,18 +310,24 @@ export default function AdminInventoryPage() {
     return params;
   }, [
     search, categorizedFilter, categoryId, subCategoryId, statusFilter,
-    syncFilter, missingImage, missingPrice, missingAi, clothTypeFilter,
-    colorFilter, sort, page, limit,
+    retailPriceFilter, syncFilter, missingImage, missingPrice, missingAi,
+    clothTypeFilter, colorFilter, sort, page, limit,
   ]);
 
   const fetchProducts = useCallback(async () => {
+    if (fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+
     setLoading(true);
     try {
       const params = buildQueryParams();
       params.set('page', String(page));
       params.set('limit', String(limit));
 
-      const res = await fetch(`/api/admin/products?${params}`);
+      const res = await fetch(`/api/admin/products?${params}`, { signal: controller.signal });
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || `HTTP ${res.status}`);
@@ -326,6 +341,9 @@ export default function AdminInventoryPage() {
       } else if (typeof data.uncategorizedCount === 'number') {
         setUncategorizedCount(data.uncategorizedCount);
       }
+      if (typeof data.missingRetailCount === 'number') {
+        setMissingRetailCount(data.missingRetailCount);
+      }
       if (data.facets) {
         setFacets({
           clothTypes: data.facets.clothTypes || [],
@@ -333,12 +351,15 @@ export default function AdminInventoryPage() {
         });
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       console.error('Fetch products error:', err);
       setFetchError(err.message || 'Failed to load products');
       setProducts([]);
       setTotal(0);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, [buildQueryParams, page, limit]);
 
@@ -359,7 +380,12 @@ export default function AdminInventoryPage() {
       window.history.replaceState(null, '', nextUrl);
     }
     const t = setTimeout(fetchProducts, 250);
-    return () => clearTimeout(t);
+    return () => {
+      clearTimeout(t);
+      if (fetchAbortRef.current) {
+        fetchAbortRef.current.abort();
+      }
+    };
   }, [filtersReady, buildQueryParams, fetchProducts]);
 
   const resetAllFilters = () => {
@@ -368,6 +394,7 @@ export default function AdminInventoryPage() {
     setCategoryId('');
     setSubCategoryId('');
     setStatusFilter('');
+    setRetailPriceFilter('');
     setSyncFilter('');
     setMissingImage('');
     setMissingPrice('');
@@ -1135,7 +1162,7 @@ export default function AdminInventoryPage() {
   const selectedCategory = categories.find((c) => c.id === categoryId) || null;
   const advancedFilterCount = [missingImage, missingPrice, missingAi, clothTypeFilter, colorFilter].filter(Boolean).length;
   const hasAnyFilter = Boolean(
-    search || categorizedFilter || categoryId || subCategoryId || statusFilter || syncFilter || advancedFilterCount > 0
+    search || categorizedFilter || categoryId || subCategoryId || statusFilter || retailPriceFilter || syncFilter || advancedFilterCount > 0
   );
 
   return (
@@ -1499,6 +1526,46 @@ export default function AdminInventoryPage() {
             <option value="ARCHIVED">Archived</option>
           </select>
 
+          {/* Retail Price Filter */}
+          <select
+            value={retailPriceFilter}
+            onChange={e => { setRetailPriceFilter(e.target.value as any); setPage(1); }}
+            aria-label="Filter by retail price"
+            className={`px-3 py-2.5 rounded-xl border text-sm cursor-pointer transition-colors focus:outline-none focus:border-accent ${
+              retailPriceFilter === 'missing'
+                ? 'border-rose-400 bg-rose-50 text-rose-900 font-semibold ring-2 ring-rose-300/40'
+                : retailPriceFilter === 'has'
+                ? 'border-emerald-400 bg-emerald-50 text-emerald-900 font-semibold'
+                : 'border-cream-border bg-white text-charcoal'
+            }`}
+          >
+            <option value="">All Retail Prices</option>
+            <option value="missing">
+              Without Retail Price{missingRetailCount !== null ? ` (${missingRetailCount})` : ''}
+            </option>
+            <option value="has">Has Retail Price</option>
+          </select>
+
+          {missingRetailCount !== null && missingRetailCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setRetailPriceFilter(retailPriceFilter === 'missing' ? '' : 'missing');
+                setPage(1);
+              }}
+              title={retailPriceFilter === 'missing' ? 'Show all prices' : 'Show products without a retail price'}
+              className={`px-3 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
+                retailPriceFilter === 'missing'
+                  ? 'bg-rose-600 text-white border-rose-700 shadow-sm'
+                  : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100 hover:border-rose-300'
+              }`}
+            >
+              <span>₹0</span>
+              <span>{missingRetailCount} No Retail</span>
+              {retailPriceFilter === 'missing' && <span className="text-[10px] bg-black/20 px-1 rounded font-normal">Active ✕</span>}
+            </button>
+          )}
+
           {/* Sort */}
           <div className="relative inline-flex items-center">
             <ArrowUpDown className="w-3.5 h-3.5 text-charcoal-muted absolute left-3 pointer-events-none" />
@@ -1808,17 +1875,30 @@ export default function AdminInventoryPage() {
 
                       {/* Price */}
                       <td className="px-4 py-4">
-                        {(product.retailPrice != null || product.price != null || product.unitPrice != null) ? (
+                        {product.retailPrice != null && product.retailPrice > 0 ? (
                           <div>
                             <p className="text-sm font-bold text-charcoal">
-                              ₹{(product.retailPrice ?? product.price ?? product.unitPrice)?.toLocaleString('en-IN')}
+                              ₹{product.retailPrice.toLocaleString('en-IN')}
                             </p>
-                            {product.unitPrice != null && (product.retailPrice ?? product.price) != null && product.unitPrice !== (product.retailPrice ?? product.price) && (
+                            {product.dealerPrice != null && product.dealerPrice > 0 && (
+                              <p className="text-[10px] text-charcoal-muted">Dealer: ₹{product.dealerPrice.toLocaleString('en-IN')}</p>
+                            )}
+                            {product.unitPrice != null && product.unitPrice > 0 && product.unitPrice !== product.retailPrice && (
                               <p className="text-[10px] text-charcoal-muted">Cost: ₹{product.unitPrice.toLocaleString('en-IN')}</p>
                             )}
                           </div>
                         ) : (
-                          <span className="text-[10px] text-charcoal-light italic">—</span>
+                          <div className="space-y-0.5">
+                            <span className="inline-block px-2 py-0.5 rounded-md bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-bold whitespace-nowrap">
+                              No Retail Price
+                            </span>
+                            {product.dealerPrice != null && product.dealerPrice > 0 && (
+                              <p className="text-[10px] text-charcoal-muted">Dealer: ₹{product.dealerPrice.toLocaleString('en-IN')}</p>
+                            )}
+                            {product.unitPrice != null && product.unitPrice > 0 && (
+                              <p className="text-[10px] text-charcoal-muted">Cost: ₹{product.unitPrice.toLocaleString('en-IN')}</p>
+                            )}
+                          </div>
                         )}
                       </td>
 

@@ -1,47 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { auth } from '@/lib/auth';
+import { mergeGeneratedImagesSafely } from '@/lib/generated-images';
 import { resolveOrEnsureTemplateDbId } from '@/lib/hardcoded-templates';
-
-function mergeAndDeduplicateImages(
-  existingImages: Record<string, any> = {},
-  newImages: Record<string, any> = {}
-): Record<string, any> {
-  const merged: Record<string, any> = {};
-  const seenUrls = new Set<string>();
-
-  // Process newImages first so newest additions/updates take priority
-  for (const [key, val] of Object.entries(newImages)) {
-    const url = typeof val === 'string' ? val : (val as any)?.imageUrl;
-    if (url) {
-      const cleanUrl = url.trim().replace(/[\\'";,\s]+$/, '');
-      if (!seenUrls.has(cleanUrl)) {
-        seenUrls.add(cleanUrl);
-        merged[key] = val;
-      }
-    } else {
-      merged[key] = val;
-    }
-  }
-
-  // Then add existingImages only if their imageUrl is NOT already present
-  for (const [key, val] of Object.entries(existingImages)) {
-    if (!merged[key]) {
-      const url = typeof val === 'string' ? val : (val as any)?.imageUrl;
-      if (url) {
-        const cleanUrl = url.trim().replace(/[\\'";,\s]+$/, '');
-        if (!seenUrls.has(cleanUrl)) {
-          seenUrls.add(cleanUrl);
-          merged[key] = val;
-        }
-      } else {
-        merged[key] = val;
-      }
-    }
-  }
-
-  return merged;
-}
 
 // GET /api/customer/orders — List orders for current user
 export async function GET(req: NextRequest) {
@@ -77,6 +38,46 @@ export async function GET(req: NextRequest) {
   }
 }
 
+async function syncOrderImagesToProduct(params: {
+  productId?: string;
+  stockCode?: string;
+  orderId: string;
+  aspectRatio?: string;
+  captions?: any;
+  generatedImages?: Record<string, any>;
+  replaceGeneratedImages?: boolean;
+}) {
+  const { productId, stockCode, orderId, aspectRatio, captions, generatedImages, replaceGeneratedImages } = params;
+  if ((!productId && !stockCode) || !generatedImages) return;
+  if (!replaceGeneratedImages && Object.keys(generatedImages).length === 0) return;
+
+  const product = productId
+    ? await prisma.product.findUnique({ where: { id: productId } })
+    : (stockCode ? await prisma.product.findFirst({ where: { OR: [{ stockCode }, { code1: stockCode }] } }) : null);
+
+  if (!product) return;
+
+  const finalImages = replaceGeneratedImages
+    ? mergeGeneratedImagesSafely({}, generatedImages)
+    : mergeGeneratedImagesSafely(product.generatedImages, generatedImages);
+  const firstImage = Object.values(finalImages)[0];
+  const hasValidCover =
+    Boolean(product.coverImageUrl) &&
+    !product.coverImageUrl?.includes('tempfile') &&
+    Object.values(finalImages).some((img) => img?.imageUrl === product.coverImageUrl);
+
+  await prisma.product.update({
+    where: { id: product.id },
+    data: {
+      generatedImages: finalImages as any,
+      linkedOrderId: orderId,
+      aspectRatio: aspectRatio || product.aspectRatio,
+      coverImageUrl: hasValidCover ? product.coverImageUrl : (firstImage?.imageUrl || product.coverImageUrl),
+      captions: captions ? (captions as any) : product.captions,
+    },
+  });
+}
+
 // POST /api/customer/orders — Save/update a customer order
 export async function POST(req: NextRequest) {
   try {
@@ -98,6 +99,7 @@ export async function POST(req: NextRequest) {
       selectedOptions,
       aspectRatio,
       generatedImages,
+      replaceGeneratedImages,
       captions,
       status,
     } = body;
@@ -121,8 +123,10 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
       }
 
-      const deduplicatedOrderImages = generatedImages
-        ? mergeAndDeduplicateImages({}, generatedImages as Record<string, any>)
+      const mergedOrderImages = generatedImages
+        ? (replaceGeneratedImages
+            ? mergeGeneratedImagesSafely({}, generatedImages as Record<string, any>)
+            : mergeGeneratedImagesSafely(existingOrder.generatedImages, generatedImages as Record<string, any>))
         : undefined;
 
       const order = await prisma.customerOrder.update({
@@ -135,41 +139,27 @@ export async function POST(req: NextRequest) {
           selectedModelId: selectedModelId ?? undefined,
           selectedOptions: selectedOptions ?? undefined,
           aspectRatio: aspectRatio ?? undefined,
-          generatedImages: deduplicatedOrderImages ?? undefined,
+          generatedImages: mergedOrderImages ?? undefined,
           captions: captions ?? undefined,
           status: status ?? undefined,
         },
       });
 
-      // Auto-link: if order has (productId or stockCode) + generatedImages, attach to Product
-      if ((productId || stockCode) && generatedImages && Object.keys(generatedImages).length > 0) {
-        const product = productId
-          ? await prisma.product.findUnique({ where: { id: productId } })
-          : (stockCode ? await prisma.product.findFirst({ where: { OR: [{ stockCode }, { code1: stockCode }] } }) : null);
-        if (product) {
-          const existingImages = (product.generatedImages as Record<string, any>) || {};
-          const newImages = (generatedImages as Record<string, any>) || {};
-          const mergedImages = mergeAndDeduplicateImages(existingImages, newImages);
-          const firstImage = Object.values(mergedImages as Record<string, {imageUrl: string}>)[0];
-
-          await prisma.product.update({
-            where: { id: product.id },
-            data: {
-              generatedImages: mergedImages as any,
-              linkedOrderId: id,
-              aspectRatio: aspectRatio || product.aspectRatio,
-              coverImageUrl: (!product.coverImageUrl || !Object.values(mergedImages as Record<string, any>).some((img: any) => img?.imageUrl === product.coverImageUrl)) ? (firstImage?.imageUrl || product.coverImageUrl) : product.coverImageUrl,
-              captions: captions ? captions as any : product.captions,
-            },
-          });
-        }
-      }
+      await syncOrderImagesToProduct({
+        productId,
+        stockCode,
+        orderId: id,
+        aspectRatio,
+        captions,
+        generatedImages,
+        replaceGeneratedImages: Boolean(replaceGeneratedImages),
+      });
 
       return NextResponse.json({ order });
     }
 
     const deduplicatedNewOrderImages = generatedImages
-      ? mergeAndDeduplicateImages({}, generatedImages as Record<string, any>)
+      ? mergeGeneratedImagesSafely({}, generatedImages as Record<string, any>)
       : null;
 
     const resolvedTemplateId = await resolveOrEnsureTemplateDbId(templateId);
@@ -191,29 +181,15 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    // Auto-link for newly created order
-    if ((productId || stockCode) && generatedImages && Object.keys(generatedImages).length > 0) {
-      const product = productId
-        ? await prisma.product.findUnique({ where: { id: productId } })
-        : (stockCode ? await prisma.product.findFirst({ where: { OR: [{ stockCode }, { code1: stockCode }] } }) : null);
-      if (product) {
-        const existingImages = (product.generatedImages as Record<string, any>) || {};
-        const newImages = (generatedImages as Record<string, any>) || {};
-        const mergedImages = mergeAndDeduplicateImages(existingImages, newImages);
-        const firstImage = Object.values(mergedImages as Record<string, {imageUrl: string}>)[0];
-
-        await prisma.product.update({
-          where: { id: product.id },
-          data: {
-            generatedImages: mergedImages as any,
-            linkedOrderId: order.id,
-            aspectRatio: aspectRatio || product.aspectRatio,
-            coverImageUrl: (!product.coverImageUrl || !Object.values(mergedImages as Record<string, any>).some((img: any) => img?.imageUrl === product.coverImageUrl)) ? (firstImage?.imageUrl || product.coverImageUrl) : product.coverImageUrl,
-            captions: captions ? captions as any : product.captions,
-          },
-        });
-      }
-    }
+    await syncOrderImagesToProduct({
+      productId,
+      stockCode,
+      orderId: order.id,
+      aspectRatio,
+      captions,
+      generatedImages,
+      replaceGeneratedImages: Boolean(replaceGeneratedImages),
+    });
 
     return NextResponse.json({ order }, { status: 201 });
   } catch (error: any) {

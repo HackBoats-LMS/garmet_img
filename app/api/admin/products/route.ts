@@ -11,6 +11,10 @@ function generateFriendlyCode(categorySlug: string, color: string | null | undef
   return parts.join('-');
 }
 
+const MISSING_RETAIL_PRICE_WHERE: Prisma.ProductWhereInput = {
+  OR: [{ retailPrice: null }, { retailPrice: { lte: 0 } }],
+};
+
 // GET /api/admin/products
 export async function GET(req: NextRequest) {
   try {
@@ -25,6 +29,8 @@ export async function GET(req: NextRequest) {
     const subCategoryId = searchParams.get('subCategoryId') || '';
     const categorized = searchParams.get('categorized') || '';
     const status = searchParams.get('status') || '';
+    const retailPriceParam = searchParams.get('retailPrice') || '';
+    const withoutRetailParam = searchParams.get('withoutRetailPrice') || '';
     const stockHealth = searchParams.get('stockHealth') || '';
     const syncStatus = searchParams.get('syncStatus') || '';
     const missingImage = searchParams.get('missingImage') || '';
@@ -39,7 +45,6 @@ export async function GET(req: NextRequest) {
     const skip = (page - 1) * limit;
 
     const andConditions: Prisma.ProductWhereInput[] = [];
-
     if (search) {
       andConditions.push({
         OR: [
@@ -74,6 +79,18 @@ export async function GET(req: NextRequest) {
       andConditions.push({ status: 'ACTIVE', quantity: { gt: 0, lte: 3 } });
     } else if (status) {
       andConditions.push({ status: status as any });
+    }
+
+    const effectiveRetailFilter =
+      retailPriceParam ||
+      (withoutRetailParam === 'true'
+        ? 'missing'
+        : '');
+
+    if (effectiveRetailFilter === 'missing') {
+      andConditions.push(MISSING_RETAIL_PRICE_WHERE);
+    } else if (effectiveRetailFilter === 'has') {
+      andConditions.push({ retailPrice: { gt: 0 } });
     }
 
     if (syncStatus === 'unsynced') {
@@ -147,7 +164,7 @@ export async function GET(req: NextRequest) {
       case 'code_asc':
         orderBy = { stockCode: 'asc' };
         break;
-      default:
+        default:
         orderBy = { id: 'desc' };
         break;
     }
@@ -169,6 +186,8 @@ export async function GET(req: NextRequest) {
       quantity: true,
       length_Size: true,
       sizeInventory: true,
+      kurtaLength: true,
+      pantStyle: true,
       reservedQty: true,
       soldQty: true,
       status: true,
@@ -189,6 +208,7 @@ export async function GET(req: NextRequest) {
       lowStockCount,
       categorizedCount,
       uncategorizedCount,
+      missingRetailCount,
       unsyncedCount,
       modifiedCountRows,
       clothTypesRaw,
@@ -216,6 +236,7 @@ export async function GET(req: NextRequest) {
       prisma.product.count({ where: { status: 'ACTIVE', quantity: { gt: 0, lte: 3 } } }),
       prisma.product.count({ where: { categoryId: { not: null } } }),
       prisma.product.count({ where: { categoryId: null } }),
+      prisma.product.count({ where: MISSING_RETAIL_PRICE_WHERE }),
       prisma.product.count({ where: { syncedAt: null } }),
       prisma.$queryRaw<{ count: number }[]>`
         SELECT COUNT(*)::int AS count FROM "Product"
@@ -251,13 +272,15 @@ export async function GET(req: NextRequest) {
     const formattedProducts = items.map((p) => {
       const genObj = (p.generatedImages as Record<string, any>) || {};
       const sortedGenList = Object.entries(genObj)
-        .sort(([, a]: any, [, b]: any) => (a.order ?? 0) - (b.order ?? 0))
-        .map(([, img]: any) => img.imageUrl)
+        .sort(([, a]: any, [, b]: any) => (a?.order ?? 0) - (b?.order ?? 0))
+        .map(([, img]: any) => (typeof img === 'string' ? img : img?.imageUrl))
         .filter(Boolean);
 
       let cover = p.coverImageUrl;
-      if ((!cover || cover.includes('tempfile')) && sortedGenList.length > 0) {
-        cover = sortedGenList[0];
+      if (!cover || cover.includes('tempfile')) {
+        if (sortedGenList.length > 0) {
+          cover = sortedGenList[0];
+        }
       }
 
       const { generatedImages: _gen, ...rest } = p;
@@ -278,6 +301,7 @@ export async function GET(req: NextRequest) {
       products: formattedProducts,
       total,
       uncategorizedCount,
+      missingRetailCount,
       stats: {
         total: totalAll,
         inStock: inStockCount,

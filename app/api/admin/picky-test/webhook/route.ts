@@ -97,7 +97,7 @@ async function handleIncoming(req: NextRequest) {
       mappingResult: processResult,
     };
 
-    saveRequest(recorded);
+    await saveRequest(recorded);
 
     return NextResponse.json(
       {

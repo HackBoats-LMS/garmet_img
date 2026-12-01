@@ -239,6 +239,13 @@ export interface UploadOptions {
   stockCode?: string;
 }
 
+function mimeToExt(mime: string): string {
+  const raw = (mime.split('/')[1] || 'jpg').toLowerCase();
+  if (raw === 'jpeg') return 'jpg';
+  if (raw.startsWith('svg')) return 'svg';
+  return raw.replace(/[^a-z0-9]/gi, '') || 'jpg';
+}
+
 /**
  * Helper to convert various image formats to a Buffer
  * Uses O(1) index slicing instead of backtracking regex to handle large base64 payloads safely
@@ -256,8 +263,7 @@ async function getImageBuffer(fileInput: string): Promise<{ buffer: Buffer; mime
 
     const mimeMatch = meta.match(/data:(image\/[^;]+)/i);
     const mime = mimeMatch ? mimeMatch[1].toLowerCase() : 'image/jpeg';
-    const rawExt = mime.split('/')[1] || 'jpg';
-    const ext = rawExt === 'jpeg' ? 'jpg' : rawExt.replace(/[^a-z0-9]/gi, '');
+    const ext = mimeToExt(mime);
     const buffer = Buffer.from(base64Data, 'base64');
     if (buffer.length < 50) {
       throw new Error(`Image buffer too small (${buffer.length} bytes) — likely corrupt or empty base64 data`);
@@ -308,7 +314,7 @@ async function getImageBuffer(fileInput: string): Promise<{ buffer: Buffer; mime
         }
 
         const mime = contentType.includes('image/') ? contentType.split(';')[0].trim() : 'image/jpeg';
-        const ext = mime.split('/')[1]?.replace('jpeg', 'jpg') || 'jpg';
+        const ext = mimeToExt(mime);
         return { buffer, mime, ext };
       } catch (err: any) {
         lastError = err;
@@ -380,35 +386,45 @@ export async function uploadToStorage(
     let { buffer, mime, ext } = await getImageBuffer(fileInput);
 
     // Studio Master Quality & 5MB Guarantee: Bypass re-compression if already optimized & under 5MB
-    try {
-      const sharp = require('sharp');
-      const meta = await sharp(buffer).metadata();
-      const isOver5MB = buffer.length > 5 * 1024 * 1024;
-      const needsDownscale = Boolean((meta.width && meta.width > 2560) || (meta.height && meta.height > 2560));
-      const isStandardWeb = mime === 'image/jpeg' || mime === 'image/webp';
+    // Preserve vector SVG and transparent PNG when preserveQuality is enabled (e.g., brand logos)
+    if (mime !== 'image/svg+xml') {
+      try {
+        const sharp = require('sharp');
+        const meta = await sharp(buffer).metadata();
+        const isOver5MB = buffer.length > 5 * 1024 * 1024;
+        const needsDownscale = Boolean((meta.width && meta.width > 2560) || (meta.height && meta.height > 2560));
+        const isStandardWeb = mime === 'image/jpeg' || mime === 'image/webp' || (Boolean(options.preserveQuality) && mime === 'image/png');
 
-      // Re-encode ONLY if image exceeds 5MB, exceeds 2560px, or is a heavy raw format (e.g. uncompressed PNG/BMP)
-      if (isOver5MB || needsDownscale || !isStandardWeb) {
-        let targetQuality = 95;
-        let jpegBuffer = await sharp(buffer)
-          .resize({ width: 2560, height: 2560, fit: 'inside', withoutEnlargement: true })
-          .jpeg({ quality: targetQuality, mozjpeg: true, progressive: true, chromaSubsampling: '4:4:4' })
-          .toBuffer();
-
-        // Safety fallback: if somehow still over 5MB, gently step down quality to guarantee < 5MB
-        if (jpegBuffer.length > 5 * 1024 * 1024) {
-          jpegBuffer = await sharp(buffer)
+        if (options.preserveQuality && mime === 'image/png') {
+          if (isOver5MB || needsDownscale) {
+            buffer = await sharp(buffer)
+              .resize({ width: 2560, height: 2560, fit: 'inside', withoutEnlargement: true })
+              .png({ compressionLevel: 9 })
+              .toBuffer();
+          }
+        } else if (isOver5MB || needsDownscale || !isStandardWeb) {
+          // Re-encode ONLY if image exceeds 5MB, exceeds 2560px, or is a heavy raw format (e.g. uncompressed PNG/BMP)
+          const targetQuality = 95;
+          let jpegBuffer = await sharp(buffer)
             .resize({ width: 2560, height: 2560, fit: 'inside', withoutEnlargement: true })
-            .jpeg({ quality: 90, mozjpeg: true, progressive: true, chromaSubsampling: '4:4:4' })
+            .jpeg({ quality: targetQuality, mozjpeg: true, progressive: true, chromaSubsampling: '4:4:4' })
             .toBuffer();
-        }
 
-        buffer = jpegBuffer;
-        mime = 'image/jpeg';
-        ext = 'jpg';
+          // Safety fallback: if somehow still over 5MB, gently step down quality to guarantee < 5MB
+          if (jpegBuffer.length > 5 * 1024 * 1024) {
+            jpegBuffer = await sharp(buffer)
+              .resize({ width: 2560, height: 2560, fit: 'inside', withoutEnlargement: true })
+              .jpeg({ quality: 90, mozjpeg: true, progressive: true, chromaSubsampling: '4:4:4' })
+              .toBuffer();
+          }
+
+          buffer = jpegBuffer;
+          mime = 'image/jpeg';
+          ext = 'jpg';
+        }
+      } catch (sharpErr: any) {
+        console.warn('[Storage] Sharp inspection fallback/skipped:', sharpErr?.message);
       }
-    } catch (sharpErr: any) {
-      console.warn('[Storage] Sharp inspection fallback/skipped:', sharpErr?.message);
     }
 
     const fileName = options.publicId ? `${options.publicId}.${ext}` : `${Date.now()}.${ext}`;

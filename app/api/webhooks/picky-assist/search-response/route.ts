@@ -88,7 +88,7 @@ async function handleSearchCallback(req: NextRequest) {
         remoteProduct: savedSearch.product,
       },
     };
-    saveRequest(recorded);
+    await saveRequest(recorded);
   } catch (err) {
     console.error('[Search Callback] Failed to log to logStore:', err);
   }

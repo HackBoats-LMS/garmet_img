@@ -160,6 +160,7 @@ model Product {
   @@index([createdAt])
   @@index([categoryId, updatedAt])
   @@index([subCategoryId, updatedAt])
+  @@index([retailPrice])
   @@index([syncedAt])
   @@index([status, quantity])
   @@index([clothType])
@@ -425,3 +426,27 @@ model SystemSetting {
   updatedAt   DateTime @updatedAt
 }
 
+model PickyAssistOrderLog {
+  id             String   @id
+  timestamp      DateTime @default(now())
+  method         String   @default("POST")
+  url            String
+  ip             String?
+  detectedType   String?
+  orderReference String?
+  customerPhone  String?
+  actionTaken    String?
+  success        Boolean  @default(false)
+  responseStatus Int      @default(200)
+  headers        Json?
+  query          Json?
+  body           Json?
+  rawBody        String?
+  mappingResult  Json?
+  expiresAt      DateTime
+  createdAt      DateTime @default(now())
+
+  @@index([expiresAt])
+  @@index([createdAt])
+  @@index([orderReference])
+}
